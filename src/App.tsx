@@ -12,10 +12,10 @@ function normalizeMode(v: string): Mode {
 }
 
 function OverlayPill() {
-  const [status, setStatus] = useState<"recording" | "processing" | "done">(
+  const [status, setStatus] = useState<"recording" | "processing" | "done" | "lang-flash">(
     "recording"
   );
-  const [mode, setMode] = useState<Mode>("auto");
+  const [mode, setMode] = useState<Mode>("en");
 
   useEffect(() => {
     document.documentElement.classList.add("overlay-mode");
@@ -29,7 +29,7 @@ function OverlayPill() {
       if (
         event.payload === "recording" ||
         event.payload === "processing" ||
-        event.payload === "done"
+        event.payload === "done" || event.payload === "lang-flash"
       ) {
         setStatus(event.payload);
       }
@@ -49,6 +49,8 @@ function OverlayPill() {
   const label =
     status === "recording"
       ? `Listening (${badge})`
+      : status === "lang-flash"
+      ? `Language: ${mode === "bn" ? "বাংলা" : "EN"}`
       : status === "processing"
       ? "Transcribing..."
       : "Pasted ✓";
@@ -64,7 +66,7 @@ function OverlayPill() {
 }
 
 function MainApp() {
-  const [mode, setMode] = useState<Mode>("auto");
+  const [mode, setMode] = useState<Mode>("en");
   const [hotwords, setHotwords] = useState("");
   const [savedMsg, setSavedMsg] = useState("");
   const [recording, setRecording] = useState(false);
@@ -88,7 +90,7 @@ function MainApp() {
       } else if (event.payload === "processing") {
         setRecording(false);
         setProcessing(true);
-      } else if (event.payload === "done") {
+      } else if (event.payload === "done" || event.payload === "lang-flash") {
         setRecording(false);
         setProcessing(false);
       }

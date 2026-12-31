@@ -12,6 +12,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 const TOGGLE_FILE: &str = "/tmp/voice-typer.toggle";
+const LANG_TOGGLE_FILE: &str = "/tmp/voice-typer.lang";
 const HOTWORDS_FILE: &str = "../models/hotwords.txt";
 
 struct RecordingHandle {
@@ -23,7 +24,7 @@ struct AppState {
     en_model: Arc<tinyasr::Models>,
     bn_model: Arc<tinyasr::Models>,
     lid: Arc<Mutex<tinyasr::lid::Model>>,
-    active_lang: Mutex<String>, // "auto", "en", or "bn"
+    active_lang: Arc<Mutex<String>>, // "auto", "en", or "bn"
     hotwords: Mutex<Vec<String>>,
     recording: Mutex<Option<RecordingHandle>>,
 }
@@ -138,11 +139,7 @@ fn begin_recording(state: &AppState) -> Result<(), String> {
         return Ok(());
     }
 
-    let mode = state
-        .active_lang
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_else(|_| "auto".to_string());
+    let active_lang = state.active_lang.clone();
     let hotwords = state
         .hotwords
         .lock()
@@ -211,6 +208,12 @@ fn begin_recording(state: &AppState) -> Result<(), String> {
         let audio_secs = audio_16k.len() as f32 / tinyasr::SAMPLE_RATE as f32;
         let t_start = std::time::Instant::now();
 
+        // Read the latest selected language AFTER speaking finishes (so F10 works even mid-recording!)
+        let mode = active_lang
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "en".to_string());
+
         // Pick language automatically using only the first 8 seconds of audio
         let detected_lang = if mode == "auto" {
             let lid_len = audio_16k.len().min(tinyasr::SAMPLE_RATE as usize * 8);
@@ -246,13 +249,13 @@ fn begin_recording(state: &AppState) -> Result<(), String> {
 
         // Use beam = 2 when custom hotwords are active so biasing can pick them;
         // otherwise keep greedy beam = 1 for maximum speed.
-        let beam = if hotwords.is_empty() { 1 } else { 2 };
+        let beam = if hotwords.is_empty() { 1 } else { 4 };
         let mut tr = tinyasr::Transcription::new(&models, detected_lang, beam)
             .map_err(|e| format!("TinyASR transcription error ({detected_lang}): {e}"))?;
 
         if !hotwords.is_empty() {
             let refs: Vec<&str> = hotwords.iter().map(|s| s.as_str()).collect();
-            tr.set_context_phrases(&refs, tinyasr::DEFAULT_CONTEXT_SCORE);
+            tr.set_context_phrases(&refs, tinyasr::DEFAULT_CONTEXT_SCORE * 1.6);
         }
 
         tr.push(&audio_16k);
@@ -374,7 +377,33 @@ fn set_overlay_visible(app: &AppHandle, visible: bool) {
 fn spawn_hotkey_watcher(app: AppHandle) {
     thread::spawn(move || {
         let path = Path::new(TOGGLE_FILE);
+        let lang_path = Path::new(LANG_TOGGLE_FILE);
         loop {
+            if lang_path.exists() {
+                let _ = std::fs::remove_file(lang_path);
+                let state = app.state::<AppState>();
+                let is_rec = state.recording.lock().map(|g| g.is_some()).unwrap_or(false);
+                if let Ok(mut guard) = state.active_lang.lock() {
+                    let next = if guard.as_str() == "bn" { "en" } else { "bn" };
+                    *guard = next.to_string();
+                    println!("[Voice Typer] Quick-switched language -> {next}");
+                    let _ = app.emit("lang-changed", next);
+                    if !is_rec {
+                        let _ = app.emit("hotkey-status", "lang-flash");
+                        set_overlay_visible(&app, true);
+                        let app_clone = app.clone();
+                        let state_clone = app.clone();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(900));
+                            let st = state_clone.state::<AppState>();
+                            let now_rec = st.recording.lock().map(|g| g.is_some()).unwrap_or(false);
+                            if !now_rec {
+                                set_overlay_visible(&app_clone, false);
+                            }
+                        });
+                    }
+                }
+            }
             if path.exists() {
                 let _ = std::fs::remove_file(path);
                 let state = app.state::<AppState>();
@@ -462,7 +491,7 @@ pub fn run() {
             en_model: Arc::new(en_model),
             bn_model: Arc::new(bn_model),
             lid: Arc::new(Mutex::new(lid)),
-            active_lang: Mutex::new("auto".to_string()),
+            active_lang: Arc::new(Mutex::new("en".to_string())),
             hotwords: Mutex::new(hotwords),
             recording: Mutex::new(None),
         })

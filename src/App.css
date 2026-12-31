@@ -176,3 +176,7 @@ body.overlay-mode {
     transform: scale(0.8);
   }
 }
+
+.pill-lang-flash .pill-dot {
+  background: #3b82f6;
+}
