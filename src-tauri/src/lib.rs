@@ -678,6 +678,130 @@ fn toggle_from_overlay() -> Result<(), String> {
     std::fs::write("/tmp/voice-typer.toggle", "").map_err(|e| e.to_string())
 }
 
+
+// === voice-typer: settings_v1 ===
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[serde(default)]
+pub struct AppSettings {
+    pub pill_position: String,
+    pub wave_theme: String,
+    pub enter_to_stop: bool,
+    pub live_preview: bool,
+    pub default_lang: String,
+    pub restore_clipboard: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            pill_position: "bottom-center".to_string(),
+            wave_theme: "google".to_string(),
+            enter_to_stop: true,
+            live_preview: true,
+            default_lang: "en".to_string(),
+            restore_clipboard: true,
+        }
+    }
+}
+
+fn vt_settings_path() -> std::path::PathBuf {
+    std::path::PathBuf::from("../models/settings.json")
+}
+
+fn vt_load_settings() -> AppSettings {
+    std::fs::read_to_string(vt_settings_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<AppSettings>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn vt_position_overlay(app: &tauri::AppHandle, position: &str) {
+    use tauri::Manager;
+    let Some(overlay) = app.get_webview_window("overlay") else {
+        return;
+    };
+    let Ok(Some(monitor)) = overlay.current_monitor() else {
+        return;
+    };
+    let m_size = monitor.size();
+    let m_pos = monitor.position();
+    let w_size = overlay.outer_size().unwrap_or(tauri::PhysicalSize {
+        width: 440,
+        height: 78,
+    });
+    let margin_x: i32 = 32;
+    let margin_top: i32 = 46;
+    let margin_bottom: i32 = 52;
+
+    let mw = m_size.width as i32;
+    let mh = m_size.height as i32;
+    let ww = w_size.width as i32;
+    let wh = w_size.height as i32;
+
+    let (x, y) = match position {
+        "top-left" => (m_pos.x + margin_x, m_pos.y + margin_top),
+        "top-center" => (m_pos.x + (mw - ww) / 2, m_pos.y + margin_top),
+        "top-right" => (m_pos.x + mw - ww - margin_x, m_pos.y + margin_top),
+        "bottom-left" => (m_pos.x + margin_x, m_pos.y + mh - wh - margin_bottom),
+        "bottom-right" => (m_pos.x + mw - ww - margin_x, m_pos.y + mh - wh - margin_bottom),
+        _ => (m_pos.x + (mw - ww) / 2, m_pos.y + mh - wh - margin_bottom),
+    };
+
+    let _ = overlay.set_position(tauri::PhysicalPosition::new(x, y));
+}
+
+#[tauri::command]
+fn get_settings() -> AppSettings {
+    vt_load_settings()
+}
+
+#[tauri::command]
+fn save_settings(app: tauri::AppHandle, settings: AppSettings) -> Result<(), String> {
+    use tauri::Emitter;
+    if let Some(parent) = vt_settings_path().parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let json = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    std::fs::write(vt_settings_path(), json).map_err(|e| e.to_string())?;
+
+    // Keep existing live_preview.txt toggle in sync
+    let _ = std::fs::write(
+        "../models/live_preview.txt",
+        if settings.live_preview { "1" } else { "0" },
+    );
+
+    vt_position_overlay(&app, &settings.pill_position);
+    let _ = app.emit("settings-updated", &settings);
+    Ok(())
+}
+
+#[tauri::command]
+fn preview_overlay(app: tauri::AppHandle, position: String) -> Result<(), String> {
+    use tauri::Manager;
+    vt_position_overlay(&app, &position);
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        let _ = overlay.show();
+        let overlay_clone = overlay.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1900));
+            let _ = overlay_clone.hide();
+        });
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_hotwords_text() -> String {
+    std::fs::read_to_string("../models/hotwords.txt").unwrap_or_default()
+}
+
+#[tauri::command]
+fn save_hotwords_text(text: String) -> Result<(), String> {
+    let _ = std::fs::create_dir_all("../models");
+    std::fs::write("../models/hotwords.txt", text).map_err(|e| e.to_string())
+}
+// === end voice-typer: settings_v1 ===
+
 pub fn run() {
     let vad_bytes = std::fs::read("../models/silero_vad.onnx")
         .expect("Failed to read ../models/silero_vad.onnx");
@@ -741,7 +865,7 @@ pub fn run() {
             get_live_preview,
             set_live_preview,
             start_recording,
-            stop_recording, toggle_from_overlay,
+            stop_recording, toggle_from_overlay, get_settings, save_settings, preview_overlay, get_hotwords_text, save_hotwords_text,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

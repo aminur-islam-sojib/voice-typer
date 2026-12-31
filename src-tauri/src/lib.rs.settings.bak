@@ -1,0 +1,748 @@
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::SampleFormat;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+
+const TOGGLE_FILE: &str = "/tmp/voice-typer.toggle";
+const LANG_TOGGLE_FILE: &str = "/tmp/voice-typer.lang";
+const HOTWORDS_FILE: &str = "../models/hotwords.txt";
+const PREVIEW_FILE: &str = "../models/live_preview.txt";
+
+struct RecordingHandle {
+    stop: Arc<AtomicBool>,
+    worker: JoinHandle<Result<String, String>>,
+}
+
+struct AppState {
+    en_model: Arc<tinyasr::Models>,
+    bn_model: Arc<tinyasr::Models>,
+    lid: Arc<Mutex<tinyasr::lid::Model>>,
+    active_lang: Arc<Mutex<String>>, // "auto", "en", or "bn"
+    hotwords: Mutex<Vec<String>>,
+    live_preview: Arc<AtomicBool>,
+    recording: Mutex<Option<RecordingHandle>>,
+}
+
+fn parse_hotwords(raw: &str) -> Vec<String> {
+    raw.split([',', '\n'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn load_hotwords() -> Vec<String> {
+    std::fs::read_to_string(HOTWORDS_FILE)
+        .map(|s| parse_hotwords(&s))
+        .unwrap_or_default()
+}
+
+fn load_live_preview() -> bool {
+    std::fs::read_to_string(PREVIEW_FILE)
+        .map(|s| s.trim() != "0")
+        .unwrap_or(true)
+}
+
+/// Convert interleaved multi-channel audio at `src_rate` to mono 16 kHz f32.
+fn to_mono_16k(input: &[f32], channels: usize, src_rate: u32) -> Vec<f32> {
+    if input.is_empty() || channels == 0 {
+        return Vec::new();
+    }
+    let mono: Vec<f32> = input
+        .chunks(channels)
+        .map(|frame| frame.iter().sum::<f32>() / channels as f32)
+        .collect();
+
+    let dst_rate = tinyasr::SAMPLE_RATE;
+    if src_rate == dst_rate {
+        return mono;
+    }
+
+    let ratio = src_rate as f64 / dst_rate as f64;
+    let out_len = (mono.len() as f64 / ratio) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = i as f64 * ratio;
+        let idx = pos as usize;
+        let frac = (pos - idx as f64) as f32;
+        let s0 = mono.get(idx).copied().unwrap_or(0.0);
+        let s1 = mono.get(idx + 1).copied().unwrap_or(s0);
+        out.push(s0 + (s1 - s0) * frac);
+    }
+    out
+}
+
+fn append_words(out: &mut String, words: &[tinyasr::Word]) {
+    for w in words {
+        if !out.is_empty() && !w.join {
+            out.push(' ');
+        }
+        out.push_str(&w.text);
+    }
+}
+
+fn tail_chars(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let skip = count - max_chars;
+    let tail: String = s.chars().skip(skip).collect();
+    format!("…{}", tail.trim_start())
+}
+
+fn wl_copy(bytes: &[u8]) -> Result<(), String> {
+    let mut child = Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("wl-copy failed to start: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(bytes)
+            .map_err(|e| format!("wl-copy write failed: {e}"))?;
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("wl-copy wait failed: {e}"))?;
+    if !status.success() {
+        return Err("wl-copy exited with error".into());
+    }
+    Ok(())
+}
+
+/// Save clipboard -> copy transcript (UTF-8 for English & Bangla) -> send Ctrl+V via ydotool -> restore clipboard.
+fn inject_text(text: &str) -> Result<(), String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+
+    let prev_clipboard = Command::new("wl-paste")
+        .arg("--no-newline")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| o.stdout);
+
+    wl_copy(trimmed.as_bytes())?;
+    thread::sleep(Duration::from_millis(80));
+
+    // Linux keycodes: 29 = LeftCtrl, 47 = V
+    let status = Command::new("ydotool")
+        .args(["key", "29:1", "47:1", "47:0", "29:0"])
+        .status()
+        .map_err(|e| format!("ydotool failed: {e}"))?;
+    if !status.success() {
+        return Err("ydotool exited with error (is ydotoold running?)".into());
+    }
+
+    if let Some(prev) = prev_clipboard {
+        thread::sleep(Duration::from_millis(350));
+        let _ = wl_copy(&prev);
+    }
+
+    Ok(())
+}
+
+fn begin_recording(app: &AppHandle, state: &AppState) -> Result<(), String> {
+    let mut guard = state.recording.lock().map_err(|_| "State lock failed")?;
+    if guard.is_some() {
+        return Ok(());
+    }
+
+    let active_lang = state.active_lang.clone();
+    let hotwords = state
+        .hotwords
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let en_model = state.en_model.clone();
+    let bn_model = state.bn_model.clone();
+    let lid = state.lid.clone();
+    let preview_enabled = state.live_preview.load(Ordering::Relaxed);
+    let app_handle = app.clone();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = stop.clone();
+
+    let worker = thread::spawn(move || -> Result<String, String> {
+        let host = cpal::default_host();
+        let device = host
+            .default_input_device()
+            .ok_or("No microphone found")?;
+        let config = device
+            .default_input_config()
+            .map_err(|e| format!("Mic config error: {e}"))?;
+
+        let channels = config.channels() as usize;
+        let sample_rate = config.sample_rate().0;
+        let raw_samples = Arc::new(Mutex::new(Vec::<f32>::new()));
+        let buf_ref = raw_samples.clone();
+        let mic_level_bits = Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits()));
+        let lvl_f32 = mic_level_bits.clone();
+        let lvl_i16 = mic_level_bits.clone();
+        let err_fn = |err| eprintln!("Audio input error: {err}");
+
+        let stream = match config.sample_format() {
+            SampleFormat::F32 => device.build_input_stream(
+                &config.into(),
+                move |data: &[f32], _| {
+                    if !data.is_empty() {
+                        let sum_sq: f32 = data.iter().map(|s| s * s).sum();
+                        let rms = (sum_sq / data.len() as f32).sqrt();
+                        let norm = (rms * 9.0).clamp(0.0, 1.0);
+                        lvl_f32.store(norm.to_bits(), Ordering::Relaxed);
+                    }
+                    if let Ok(mut b) = buf_ref.lock() {
+                        b.extend_from_slice(data);
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            SampleFormat::I16 => device.build_input_stream(
+                &config.into(),
+                move |data: &[i16], _| {
+                    if !data.is_empty() {
+                        let scale = i16::MAX as f32;
+                        let sum_sq: f32 = data.iter().map(|&s| { let f = s as f32 / scale; f * f }).sum();
+                        let rms = (sum_sq / data.len() as f32).sqrt();
+                        let norm = (rms * 9.0).clamp(0.0, 1.0);
+                        lvl_i16.store(norm.to_bits(), Ordering::Relaxed);
+                    }
+                    if let Ok(mut b) = buf_ref.lock() {
+                        b.extend(data.iter().map(|&s| s as f32 / i16::MAX as f32));
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            other => return Err(format!("Unsupported mic format: {other:?}")),
+        }
+        .map_err(|e| format!("Failed to open mic stream: {e}"))?;
+
+        stream.play().map_err(|e| format!("Stream play error: {e}"))?;
+
+        // Optional live streaming preview (only for the floating pill; never types into apps)
+        let mut preview_lang = active_lang
+            .lock()
+            .map(|g| if g.as_str() == "bn" { "bn" } else { "en" })
+            .unwrap_or("en")
+            .to_string();
+        let mut preview_session: Option<tinyasr::Session<'_>> = if preview_enabled {
+            let m = if preview_lang == "bn" { &bn_model } else { &en_model };
+            tinyasr::Session::new(m, &preview_lang, Default::default()).ok()
+        } else {
+            None
+        };
+        let mut preview_committed = String::new();
+        let mut preview_cursor = 0usize;
+        let mut last_preview = Instant::now();
+        let min_chunk_samples = (sample_rate as usize * channels) / 2; // ~500ms
+
+        let _ = app_handle.emit("live-preview", "");
+
+        let mut smooth_level = 0.0f32;
+        while !stop_flag.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(35));
+            let target = f32::from_bits(mic_level_bits.load(Ordering::Relaxed));
+            smooth_level = if target > smooth_level {
+                smooth_level * 0.35 + target * 0.65 // fast attack
+            } else {
+                smooth_level * 0.72 + target * 0.28 // smooth decay
+            };
+            let _ = app_handle.emit("mic-level", smooth_level);
+
+            if preview_enabled && last_preview.elapsed() >= Duration::from_millis(550) {
+                // Re-sync preview session if user pressed F10 mid-recording
+                let current_lang = active_lang
+                    .lock()
+                    .map(|g| if g.as_str() == "bn" { "bn" } else { "en" })
+                    .unwrap_or("en")
+                    .to_string();
+                if current_lang != preview_lang {
+                    preview_lang = current_lang;
+                    preview_committed.clear();
+                    let m = if preview_lang == "bn" { &bn_model } else { &en_model };
+                    preview_session = tinyasr::Session::new(m, &preview_lang, Default::default()).ok();
+                }
+
+                let chunk: Vec<f32> = if let Ok(buf) = raw_samples.lock() {
+                    if buf.len().saturating_sub(preview_cursor) >= min_chunk_samples {
+                        let end = buf.len() - (buf.len() % channels);
+                        if end > preview_cursor {
+                            let slice = buf[preview_cursor..end].to_vec();
+                            preview_cursor = end;
+                            slice
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+
+                if !chunk.is_empty() {
+                    if let Some(ref mut sess) = preview_session {
+                        let chunk_16k = to_mono_16k(&chunk, channels, sample_rate);
+                        let mut partial = String::new();
+                        for ev in sess.push(&chunk_16k) {
+                            match ev {
+                                tinyasr::Event::Commit(words) => {
+                                    append_words(&mut preview_committed, &words);
+                                }
+                                tinyasr::Event::Replace(words) => {
+                                    preview_committed.clear();
+                                    append_words(&mut preview_committed, &words);
+                                }
+                                tinyasr::Event::Partial { open, tail } => {
+                                    partial.clear();
+                                    append_words(&mut partial, &open);
+                                    append_words(&mut partial, &tail);
+                                }
+                                _ => {}
+                            }
+                        }
+                        let mut display = preview_committed.clone();
+                        if !partial.is_empty() {
+                            if !display.is_empty() {
+                                display.push(' ');
+                            }
+                            display.push_str(&partial);
+                        }
+                        let trimmed = display.trim();
+                        if !trimmed.is_empty() {
+                            let _ = app_handle.emit("live-preview", tail_chars(trimmed, 36));
+                        }
+                    }
+                }
+                last_preview = Instant::now();
+            }
+        }
+        drop(stream);
+        drop(preview_session);
+        let _ = app_handle.emit("mic-level", 0.0f32);
+
+        let captured = raw_samples
+            .lock()
+            .map_err(|_| "Audio buffer lock failed")?
+            .clone();
+        let audio_16k = to_mono_16k(&captured, channels, sample_rate);
+
+        let audio_secs = audio_16k.len() as f32 / tinyasr::SAMPLE_RATE as f32;
+        let t_start = Instant::now();
+
+        // Read the latest selected language AFTER speaking finishes (so F10 works even mid-recording!)
+        let mode = active_lang
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "en".to_string());
+
+        let detected_lang = if mode == "auto" {
+            let lid_len = audio_16k.len().min(tinyasr::SAMPLE_RATE as usize * 8);
+            let candidates = ["en", "bn"];
+            let result = lid
+                .lock()
+                .ok()
+                .and_then(|m| m.detect(&audio_16k[..lid_len], &candidates));
+            match result {
+                Some((code, prob)) => {
+                    println!("[Voice Typer] Auto-detected: {code} ({:.0}%)", prob * 100.0);
+                    if code == "bn" && prob >= 0.72 { "bn" } else { "en" }
+                }
+                None => {
+                    println!("[Voice Typer] Auto-detect unsure, defaulting to en");
+                    "en"
+                }
+            }
+        } else if mode == "bn" {
+            "bn"
+        } else {
+            "en"
+        };
+
+        let models = if detected_lang == "bn" {
+            bn_model
+        } else {
+            en_model
+        };
+
+        let lid_ms = t_start.elapsed().as_millis();
+        let t_asr = Instant::now();
+
+        let beam = if hotwords.is_empty() { 1 } else { 4 };
+        let mut tr = tinyasr::Transcription::new(&models, detected_lang, beam)
+            .map_err(|e| format!("TinyASR transcription error ({detected_lang}): {e}"))?;
+
+        if !hotwords.is_empty() {
+            let refs: Vec<&str> = hotwords.iter().map(|s| s.as_str()).collect();
+            tr.set_context_phrases(&refs, tinyasr::DEFAULT_CONTEXT_SCORE * 1.6);
+        }
+
+        tr.push(&audio_16k);
+        tr.finish();
+
+        let mut transcript = String::new();
+        for words in tr {
+            append_words(&mut transcript, &words);
+        }
+
+        let asr_ms = t_asr.elapsed().as_millis();
+        println!(
+            "[Voice Typer] Audio: {audio_secs:.1}s | LID: {lid_ms}ms | ASR: {asr_ms}ms (beam={beam}, hotwords={}, preview={preview_enabled})",
+            hotwords.len()
+        );
+
+        Ok(transcript.trim().to_string())
+    });
+
+    *guard = Some(RecordingHandle { stop, worker });
+    Ok(())
+}
+
+fn finish_recording(state: &AppState, auto_paste: bool) -> Result<String, String> {
+    let handle = state
+        .recording
+        .lock()
+        .map_err(|_| "State lock failed")?
+        .take()
+        .ok_or("Not currently recording")?;
+
+    handle.stop.store(true, Ordering::Relaxed);
+    let text = handle
+        .worker
+        .join()
+        .map_err(|_| "Recorder thread crashed".to_string())??;
+
+    if auto_paste && !text.is_empty() {
+        inject_text(&text)?;
+    }
+
+    Ok(text)
+}
+
+#[tauri::command]
+fn get_language(state: State<AppState>) -> Result<String, String> {
+    state
+        .active_lang
+        .lock()
+        .map(|g| g.clone())
+        .map_err(|_| "State lock failed".to_string())
+}
+
+#[tauri::command]
+fn set_language(lang: String, app: AppHandle, state: State<AppState>) -> Result<String, String> {
+    let normalized = match lang.as_str() {
+        "bn" => "bn",
+        "en" => "en",
+        _ => "auto",
+    }
+    .to_string();
+    *state.active_lang.lock().map_err(|_| "State lock failed")? = normalized.clone();
+    println!("[Voice Typer] Mode switched to: {normalized}");
+    let _ = app.emit("lang-changed", normalized.clone());
+    Ok(normalized)
+}
+
+#[tauri::command]
+fn get_hotwords(state: State<AppState>) -> Result<String, String> {
+    let list = state.hotwords.lock().map_err(|_| "State lock failed")?;
+    Ok(list.join(", "))
+}
+
+#[tauri::command]
+fn set_hotwords(raw: String, state: State<AppState>) -> Result<usize, String> {
+    let parsed = parse_hotwords(&raw);
+    let _ = std::fs::write(HOTWORDS_FILE, parsed.join("\n"));
+    let count = parsed.len();
+    *state.hotwords.lock().map_err(|_| "State lock failed")? = parsed;
+    println!("[Voice Typer] Saved {count} custom word(s)");
+    Ok(count)
+}
+
+#[tauri::command]
+fn get_live_preview(state: State<AppState>) -> bool {
+    state.live_preview.load(Ordering::Relaxed)
+}
+
+#[tauri::command]
+fn set_live_preview(enabled: bool, state: State<AppState>) -> bool {
+    state.live_preview.store(enabled, Ordering::Relaxed);
+    let _ = std::fs::write(PREVIEW_FILE, if enabled { "1" } else { "0" });
+    println!("[Voice Typer] Live preview in pill: {enabled}");
+    enabled
+}
+
+#[tauri::command]
+fn start_recording(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    begin_recording(&app, &state)
+}
+
+#[tauri::command]
+async fn stop_recording(state: State<'_, AppState>) -> Result<String, String> {
+    let handle = state
+        .recording
+        .lock()
+        .map_err(|_| "State lock failed")?
+        .take()
+        .ok_or("Not currently recording")?;
+
+    handle.stop.store(true, Ordering::Relaxed);
+    tauri::async_runtime::spawn_blocking(move || {
+        handle
+            .worker
+            .join()
+            .map_err(|_| "Recorder thread crashed".to_string())?
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+fn set_overlay_visible(app: &AppHandle, visible: bool) {
+    if let Some(win) = app.get_webview_window("overlay") {
+        if visible {
+            let _ = win.show();
+        } else {
+            let _ = win.hide();
+        }
+    }
+}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "show", "Open Settings", true, None::<&str>)?;
+    let lang_item = MenuItem::with_id(app, "toggle_lang", "Switch EN / BN", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit Voice Typer", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &lang_item, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::new()
+        .menu(&menu)
+        .tooltip("Voice Typer (F9: Dictate | F10: EN/BN)")
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.unminimize();
+                    let _ = win.set_focus();
+                }
+            }
+            "toggle_lang" => {
+                let state = app.state::<AppState>();
+                let is_rec = state.recording.lock().map(|g| g.is_some()).unwrap_or(false);
+                if let Ok(mut guard) = state.active_lang.lock() {
+                    let next = if guard.as_str() == "bn" { "en" } else { "bn" };
+                    *guard = next.to_string();
+                    println!("[Voice Typer] Tray switched language -> {next}");
+                    if !is_rec {
+                        set_overlay_visible(app, true);
+                        let app_emit = app.clone();
+                        let next_str = next.to_string();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(35));
+                            let _ = app_emit.emit("lang-changed", next_str);
+                            let _ = app_emit.emit("hotkey-status", "lang-flash");
+                        });
+                        let app_hide = app.clone();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(900));
+                            let st = app_hide.state::<AppState>();
+                            let now_rec = st.recording.lock().map(|g| g.is_some()).unwrap_or(false);
+                            if !now_rec {
+                                set_overlay_visible(&app_hide, false);
+                            }
+                        });
+                    } else {
+                        let _ = app.emit("lang-changed", next);
+                    }
+                }
+            }
+            "quit" => {
+                app.exit(0);
+            }
+            _ => {}
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    let _tray = builder.build(app)?;
+    Ok(())
+}
+
+fn spawn_hotkey_watcher(app: AppHandle) {
+    thread::spawn(move || {
+        let path = Path::new(TOGGLE_FILE);
+        let lang_path = Path::new(LANG_TOGGLE_FILE);
+        loop {
+            if lang_path.exists() {
+                let _ = std::fs::remove_file(lang_path);
+                let state = app.state::<AppState>();
+                let is_rec = state.recording.lock().map(|g| g.is_some()).unwrap_or(false);
+                if let Ok(mut guard) = state.active_lang.lock() {
+                    let next = if guard.as_str() == "bn" { "en" } else { "bn" };
+                    *guard = next.to_string();
+                    println!("[Voice Typer] Quick-switched language -> {next}");
+                    if !is_rec {
+                        set_overlay_visible(&app, true);
+                        let app_emit = app.clone();
+                        let next_str = next.to_string();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(35));
+                            let _ = app_emit.emit("lang-changed", next_str);
+                            let _ = app_emit.emit("hotkey-status", "lang-flash");
+                        });
+                        let app_hide = app.clone();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(900));
+                            let st = app_hide.state::<AppState>();
+                            let now_rec = st.recording.lock().map(|g| g.is_some()).unwrap_or(false);
+                            if !now_rec {
+                                set_overlay_visible(&app_hide, false);
+                            }
+                        });
+                    } else {
+                        let _ = app.emit("lang-changed", next);
+                    }
+                }
+            }
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+                let state = app.state::<AppState>();
+                let is_recording = state
+                    .recording
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false);
+
+                if !is_recording {
+                    let mode = state
+                        .active_lang
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|_| "en".to_string());
+                    if let Err(e) = begin_recording(&app, &state) {
+                        eprintln!("Start error: {e}");
+                    } else {
+                        println!("[Voice Typer] Listening ({mode})...");
+                        let _ = app.emit("lang-changed", mode);
+                        let _ = app.emit("live-preview", "");
+                        let _ = app.emit("hotkey-status", "recording");
+                        set_overlay_visible(&app, true);
+                    }
+                } else {
+                    println!("[Voice Typer] Transcribing...");
+                    let _ = app.emit("hotkey-status", "processing");
+                    match finish_recording(&state, false) {
+                        Ok(text) => {
+                            let _ = app.emit("hotkey-status", "done");
+                            let _ = app.emit("transcript-done", text.clone());
+                            let _ = app.emit("live-preview", "");
+                            // Hide pill FIRST and give GNOME Wayland 250ms to restore cursor focus
+                            set_overlay_visible(&app, false);
+                            thread::sleep(Duration::from_millis(250));
+                            if !text.is_empty() {
+                                if let Err(e) = inject_text(&text) {
+                                    eprintln!("Paste error: {e}");
+                                } else {
+                                    println!("[Voice Typer] Pasted: {}", text);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("Finish error: {e}");
+                            set_overlay_visible(&app, false);
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+    });
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+
+#[tauri::command]
+fn toggle_from_overlay() -> Result<(), String> {
+    std::fs::write("/tmp/voice-typer.toggle", "").map_err(|e| e.to_string())
+}
+
+pub fn run() {
+    let vad_bytes = std::fs::read("../models/silero_vad.onnx")
+        .expect("Failed to read ../models/silero_vad.onnx");
+    let lid_bytes = std::fs::read("../models/tinylid.bin")
+        .expect("Failed to read ../models/tinylid.bin");
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(4))
+        .unwrap_or(2);
+    println!("[Voice Typer] Using {threads} CPU threads for TinyASR");
+
+    let mut en_model = tinyasr::Models::load_file("../models/en-ru-uk.tzf", "../models/silero_vad.onnx")
+        .expect("Failed to load English TinyASR model from ../models/en-ru-uk.tzf");
+    en_model.set_threads(threads);
+
+    let mut bn_model = tinyasr::Models::load_file("../models/bn.tzf", "../models/silero_vad.onnx")
+        .expect("Failed to load Bangla TinyASR model from ../models/bn.tzf");
+    bn_model.set_threads(threads);
+
+    let mut lid = tinyasr::lid::Model::from_bytes(&lid_bytes)
+        .expect("Failed to load TinyLID model from ../models/tinylid.bin");
+    lid.set_vad(&vad_bytes)
+        .expect("Failed to attach Silero VAD to TinyLID");
+
+    let hotwords = load_hotwords();
+    let live_preview = load_live_preview();
+    println!(
+        "[Voice Typer] Loaded {} custom word(s) | Live preview: {live_preview}",
+        hotwords.len()
+    );
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .manage(AppState {
+            en_model: Arc::new(en_model),
+            bn_model: Arc::new(bn_model),
+            lid: Arc::new(Mutex::new(lid)),
+            active_lang: Arc::new(Mutex::new("en".to_string())),
+            hotwords: Mutex::new(hotwords),
+            live_preview: Arc::new(AtomicBool::new(live_preview)),
+            recording: Mutex::new(None),
+        })
+        .setup(|app| {
+            setup_tray(app.handle())?;
+            spawn_hotkey_watcher(app.handle().clone());
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    let _ = window.hide();
+                    api.prevent_close();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_language,
+            set_language,
+            get_hotwords,
+            set_hotwords,
+            get_live_preview,
+            set_live_preview,
+            start_recording,
+            stop_recording, toggle_from_overlay,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

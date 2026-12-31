@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import "./App.css";
+import { SettingsPanel } from "./SettingsPanel";
 
 type Mode = "auto" | "en" | "bn";
 type PillStatus = "recording" | "processing" | "done" | "lang-flash";
@@ -243,107 +244,7 @@ function MainApp() {
 
   const modeLabel = mode === "bn" ? "BN" : mode === "en" ? "EN" : "AUTO";
 
-  return (
-    <main className="container">
-      <h1>Voice Typer</h1>
-      <p>100% offline speech-to-text for English &amp; বাংলা</p>
-
-      <div style={{ display: "inline-flex", gap: "0.5rem", marginTop: "0.75rem" }}>
-        <button
-          onClick={() => switchMode("auto")}
-          disabled={recording || processing}
-          style={{ padding: "0.45rem 1.1rem", cursor: "pointer", ...(mode === "auto" ? activeBtnStyle : {}) }}
-        >
-          Auto
-        </button>
-        <button
-          onClick={() => switchMode("en")}
-          disabled={recording || processing}
-          style={{ padding: "0.45rem 1.1rem", cursor: "pointer", ...(mode === "en" ? activeBtnStyle : {}) }}
-        >
-          EN
-        </button>
-        <button
-          onClick={() => switchMode("bn")}
-          disabled={recording || processing}
-          style={{ padding: "0.45rem 1.1rem", cursor: "pointer", ...(mode === "bn" ? activeBtnStyle : {}) }}
-        >
-          বাংলা
-        </button>
-      </div>
-
-      <div style={{ marginTop: "1rem" }}>
-        <label style={{ display: "inline-flex", alignItems: "center", gap: "0.45rem", fontSize: "0.9rem", cursor: "pointer" }}>
-          <input
-            type="checkbox"
-            checked={livePreview}
-            onChange={(e) => togglePreview(e.target.checked)}
-          />
-          Show live preview words inside floating pill
-        </label>
-      </div>
-
-      <div style={{ marginTop: "1rem" }}>
-        <button
-          onClick={toggleRecording}
-          disabled={processing}
-          style={{ padding: "0.75rem 1.5rem", fontSize: "1rem", cursor: processing ? "wait" : "pointer" }}
-        >
-          {recording
-            ? `⏹ Stop & Transcribe (${modeLabel})`
-            : processing
-            ? "Transcribing..."
-            : `🎤 Start Recording (${modeLabel})`}
-        </button>
-      </div>
-
-      <div
-        style={{
-          marginTop: "1.25rem",
-          padding: "0.85rem 1rem",
-          borderRadius: "8px",
-          background: "rgba(255,255,255,0.06)",
-          textAlign: "left",
-        }}
-      >
-        <label style={{ display: "block", fontSize: "0.85rem", marginBottom: "0.4rem" }}>
-          <strong>Custom Words</strong> (comma-separated, improves spelling):
-        </label>
-        <div style={{ display: "flex", gap: "0.5rem" }}>
-          <input
-            type="text"
-            value={hotwords}
-            onChange={(e) => setHotwords(e.target.value)}
-            placeholder="Sojib Ahmed, Softvence, Next.js, TypeScript"
-            style={{ flex: 1, padding: "0.45rem 0.65rem" }}
-          />
-          <button onClick={saveHotwords} style={{ padding: "0.45rem 0.9rem", cursor: "pointer" }}>
-            Save
-          </button>
-        </div>
-        {savedMsg && (
-          <p style={{ color: "#52c41a", fontSize: "0.8rem", marginTop: "0.35rem" }}>{savedMsg}</p>
-        )}
-      </div>
-
-      {error && <p style={{ color: "#ff6b6b", marginTop: "1rem" }}>{error}</p>}
-
-      {text && (
-        <div
-          style={{
-            marginTop: "1.25rem",
-            padding: "1rem",
-            borderRadius: "8px",
-            background: "rgba(255,255,255,0.08)",
-            textAlign: "left",
-          }}
-        >
-          <strong>Last Transcript:</strong>
-          <p style={{ marginTop: "0.5rem", fontSize: "1.05rem" }}>{text}</p>
-        </div>
-      )}
-    </main>
-  );
+ return <SettingsPanel />;
 }
 
 export default function App() {
