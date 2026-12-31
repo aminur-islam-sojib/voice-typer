@@ -3,16 +3,23 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import "./App.css";
 
+type Lang = "en" | "bn";
+
 function OverlayPill() {
   const [status, setStatus] = useState<"recording" | "processing" | "done">(
     "recording"
   );
+  const [lang, setLang] = useState<Lang>("en");
 
   useEffect(() => {
     document.documentElement.classList.add("overlay-mode");
     document.body.classList.add("overlay-mode");
 
-    const unlisten = listen<string>("hotkey-status", (event) => {
+    invoke<string>("get_language")
+      .then((l) => setLang(l === "bn" ? "bn" : "en"))
+      .catch(() => {});
+
+    const unlistenStatus = listen<string>("hotkey-status", (event) => {
       if (
         event.payload === "recording" ||
         event.payload === "processing" ||
@@ -22,14 +29,20 @@ function OverlayPill() {
       }
     });
 
+    const unlistenLang = listen<string>("lang-changed", (event) => {
+      setLang(event.payload === "bn" ? "bn" : "en");
+    });
+
     return () => {
-      unlisten.then((fn) => fn());
+      unlistenStatus.then((fn) => fn());
+      unlistenLang.then((fn) => fn());
     };
   }, []);
 
+  const badge = lang === "bn" ? "বাং" : "EN";
   const label =
     status === "recording"
-      ? "Listening..."
+      ? `Listening (${badge})`
       : status === "processing"
       ? "Transcribing..."
       : "Pasted ✓";
@@ -45,12 +58,17 @@ function OverlayPill() {
 }
 
 function MainApp() {
+  const [lang, setLang] = useState<Lang>("en");
   const [recording, setRecording] = useState(false);
   const [processing, setProcessing] = useState(false);
   const [text, setText] = useState("");
   const [error, setError] = useState("");
 
   useEffect(() => {
+    invoke<string>("get_language")
+      .then((l) => setLang(l === "bn" ? "bn" : "en"))
+      .catch(() => {});
+
     const unlistenStatus = listen<string>("hotkey-status", (event) => {
       if (event.payload === "recording") {
         setRecording(true);
@@ -68,11 +86,26 @@ function MainApp() {
       if (event.payload) setText(event.payload);
     });
 
+    const unlistenLang = listen<string>("lang-changed", (event) => {
+      setLang(event.payload === "bn" ? "bn" : "en");
+    });
+
     return () => {
       unlistenStatus.then((fn) => fn());
       unlistenText.then((fn) => fn());
+      unlistenLang.then((fn) => fn());
     };
   }, []);
+
+  async function switchLang(next: Lang) {
+    setError("");
+    try {
+      const updated = await invoke<string>("set_language", { lang: next });
+      setLang(updated === "bn" ? "bn" : "en");
+    } catch (err) {
+      setError(String(err));
+    }
+  }
 
   async function toggleRecording() {
     setError("");
@@ -94,27 +127,65 @@ function MainApp() {
     }
   }
 
+  const activeBtnStyle = {
+    background: "#3b82f6",
+    color: "#ffffff",
+    border: "1px solid #3b82f6",
+  };
+
   return (
     <main className="container">
-      <h1>Voice Typer (English)</h1>
-      <p>Press your hotkey anywhere, or click below to test.</p>
+      <h1>Voice Typer</h1>
+      <p>100% offline speech-to-text for English &amp; বাংলা</p>
 
-      <button
-        onClick={toggleRecording}
-        disabled={processing}
+      <div
         style={{
-          marginTop: "1rem",
-          padding: "0.75rem 1.5rem",
-          fontSize: "1rem",
-          cursor: processing ? "wait" : "pointer",
+          display: "inline-flex",
+          gap: "0.5rem",
+          marginTop: "0.75rem",
         }}
       >
-        {recording
-          ? "⏹ Stop & Transcribe"
-          : processing
-          ? "Transcribing..."
-          : "🎤 Start Recording"}
-      </button>
+        <button
+          onClick={() => switchLang("en")}
+          disabled={recording || processing}
+          style={{
+            padding: "0.45rem 1.1rem",
+            cursor: "pointer",
+            ...(lang === "en" ? activeBtnStyle : {}),
+          }}
+        >
+          EN
+        </button>
+        <button
+          onClick={() => switchLang("bn")}
+          disabled={recording || processing}
+          style={{
+            padding: "0.45rem 1.1rem",
+            cursor: "pointer",
+            ...(lang === "bn" ? activeBtnStyle : {}),
+          }}
+        >
+          বাংলা
+        </button>
+      </div>
+
+      <div style={{ marginTop: "1.25rem" }}>
+        <button
+          onClick={toggleRecording}
+          disabled={processing}
+          style={{
+            padding: "0.75rem 1.5rem",
+            fontSize: "1rem",
+            cursor: processing ? "wait" : "pointer",
+          }}
+        >
+          {recording
+            ? `⏹ Stop & Transcribe (${lang === "bn" ? "বাংলা" : "EN"})`
+            : processing
+            ? "Transcribing..."
+            : `🎤 Start Recording (${lang === "bn" ? "বাংলা" : "EN"})`}
+        </button>
+      </div>
 
       {error && (
         <p style={{ color: "#ff6b6b", marginTop: "1rem" }}>{error}</p>
@@ -131,7 +202,7 @@ function MainApp() {
           }}
         >
           <strong>Last Transcript:</strong>
-          <p style={{ marginTop: "0.5rem" }}>{text}</p>
+          <p style={{ marginTop: "0.5rem", fontSize: "1.05rem" }}>{text}</p>
         </div>
       )}
     </main>

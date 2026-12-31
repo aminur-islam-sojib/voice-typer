@@ -19,7 +19,9 @@ struct RecordingHandle {
 }
 
 struct AppState {
-    models: Arc<tinyasr::Models>,
+    en_model: Arc<tinyasr::Models>,
+    bn_model: Arc<tinyasr::Models>,
+    active_lang: Mutex<String>,
     recording: Mutex<Option<RecordingHandle>>,
 }
 
@@ -80,14 +82,13 @@ fn wl_copy(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Save clipboard -> copy transcript -> send Ctrl+V via ydotool -> restore clipboard.
+/// Save clipboard -> copy transcript (UTF-8 for English & Bangla) -> send Ctrl+V via ydotool -> restore clipboard.
 fn inject_text(text: &str) -> Result<(), String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Ok(());
     }
 
-    // 1. Save current clipboard (best effort)
     let prev_clipboard = Command::new("wl-paste")
         .arg("--no-newline")
         .output()
@@ -95,11 +96,10 @@ fn inject_text(text: &str) -> Result<(), String> {
         .filter(|o| o.status.success())
         .map(|o| o.stdout);
 
-    // 2. Copy transcribed text (works for English, Bangla, and all Unicode)
     wl_copy(trimmed.as_bytes())?;
     thread::sleep(Duration::from_millis(80));
 
-    // 3. Simulate Ctrl+V (Linux keycodes: 29 = LeftCtrl, 47 = V)
+    // Linux keycodes: 29 = LeftCtrl, 47 = V
     let status = Command::new("ydotool")
         .args(["key", "29:1", "47:1", "47:0", "29:0"])
         .status()
@@ -108,7 +108,6 @@ fn inject_text(text: &str) -> Result<(), String> {
         return Err("ydotool exited with error (is ydotoold running?)".into());
     }
 
-    // 4. Restore previous clipboard after the target app reads the paste
     if let Some(prev) = prev_clipboard {
         thread::sleep(Duration::from_millis(350));
         let _ = wl_copy(&prev);
@@ -123,9 +122,19 @@ fn begin_recording(state: &AppState) -> Result<(), String> {
         return Ok(());
     }
 
+    let lang = state
+        .active_lang
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "en".to_string());
+    let models = if lang == "bn" {
+        state.bn_model.clone()
+    } else {
+        state.en_model.clone()
+    };
+
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
-    let models = state.models.clone();
 
     let worker = thread::spawn(move || -> Result<String, String> {
         let host = cpal::default_host();
@@ -180,8 +189,8 @@ fn begin_recording(state: &AppState) -> Result<(), String> {
             .clone();
         let audio_16k = to_mono_16k(&captured, channels, sample_rate);
 
-        let mut session = tinyasr::Session::new(&models, "en", Default::default())
-            .map_err(|e| format!("TinyASR session error: {e}"))?;
+        let mut session = tinyasr::Session::new(&models, &lang, Default::default())
+            .map_err(|e| format!("TinyASR session error ({lang}): {e}"))?;
 
         let mut transcript = String::new();
         for event in session.push(&audio_16k).into_iter().chain(session.finish()) {
@@ -221,6 +230,28 @@ fn finish_recording(state: &AppState, auto_paste: bool) -> Result<String, String
     }
 
     Ok(text)
+}
+
+#[tauri::command]
+fn get_language(state: State<AppState>) -> Result<String, String> {
+    state
+        .active_lang
+        .lock()
+        .map(|g| g.clone())
+        .map_err(|_| "State lock failed".to_string())
+}
+
+#[tauri::command]
+fn set_language(lang: String, app: AppHandle, state: State<AppState>) -> Result<String, String> {
+    let normalized = match lang.as_str() {
+        "bn" => "bn",
+        _ => "en",
+    }
+    .to_string();
+    *state.active_lang.lock().map_err(|_| "State lock failed")? = normalized.clone();
+    println!("[Voice Typer] Language switched to: {normalized}");
+    let _ = app.emit("lang-changed", normalized.clone());
+    Ok(normalized)
 }
 
 #[tauri::command]
@@ -272,10 +303,16 @@ fn spawn_hotkey_watcher(app: AppHandle) {
                     .unwrap_or(false);
 
                 if !is_recording {
+                    let lang = state
+                        .active_lang
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_else(|_| "en".to_string());
                     if let Err(e) = begin_recording(&state) {
                         eprintln!("Start error: {e}");
                     } else {
-                        println!("[Voice Typer] Listening...");
+                        println!("[Voice Typer] Listening ({lang})...");
+                        let _ = app.emit("lang-changed", lang);
                         let _ = app.emit("hotkey-status", "recording");
                         set_overlay_visible(&app, true);
                     }
@@ -311,20 +348,29 @@ fn spawn_hotkey_watcher(app: AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let models = tinyasr::Models::load_file("../models/en-ru-uk.tzf", "../models/silero_vad.onnx")
-        .expect("Failed to load TinyASR models from ../models/");
+    let en_model = tinyasr::Models::load_file("../models/en-ru-uk.tzf", "../models/silero_vad.onnx")
+        .expect("Failed to load English TinyASR model from ../models/en-ru-uk.tzf");
+    let bn_model = tinyasr::Models::load_file("../models/bn.tzf", "../models/silero_vad.onnx")
+        .expect("Failed to load Bangla TinyASR model from ../models/bn.tzf");
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(AppState {
-            models: Arc::new(models),
+            en_model: Arc::new(en_model),
+            bn_model: Arc::new(bn_model),
+            active_lang: Mutex::new("en".to_string()),
             recording: Mutex::new(None),
         })
         .setup(|app| {
             spawn_hotkey_watcher(app.handle().clone());
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![start_recording, stop_recording])
+        .invoke_handler(tauri::generate_handler![
+            get_language,
+            set_language,
+            start_recording,
+            stop_recording
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
