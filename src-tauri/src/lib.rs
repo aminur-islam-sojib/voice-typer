@@ -8,12 +8,15 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, State};
+use std::time::{Duration, Instant};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 const TOGGLE_FILE: &str = "/tmp/voice-typer.toggle";
 const LANG_TOGGLE_FILE: &str = "/tmp/voice-typer.lang";
 const HOTWORDS_FILE: &str = "../models/hotwords.txt";
+const PREVIEW_FILE: &str = "../models/live_preview.txt";
 
 struct RecordingHandle {
     stop: Arc<AtomicBool>,
@@ -26,6 +29,7 @@ struct AppState {
     lid: Arc<Mutex<tinyasr::lid::Model>>,
     active_lang: Arc<Mutex<String>>, // "auto", "en", or "bn"
     hotwords: Mutex<Vec<String>>,
+    live_preview: Arc<AtomicBool>,
     recording: Mutex<Option<RecordingHandle>>,
 }
 
@@ -40,6 +44,12 @@ fn load_hotwords() -> Vec<String> {
     std::fs::read_to_string(HOTWORDS_FILE)
         .map(|s| parse_hotwords(&s))
         .unwrap_or_default()
+}
+
+fn load_live_preview() -> bool {
+    std::fs::read_to_string(PREVIEW_FILE)
+        .map(|s| s.trim() != "0")
+        .unwrap_or(true)
 }
 
 /// Convert interleaved multi-channel audio at `src_rate` to mono 16 kHz f32.
@@ -78,6 +88,16 @@ fn append_words(out: &mut String, words: &[tinyasr::Word]) {
         }
         out.push_str(&w.text);
     }
+}
+
+fn tail_chars(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let skip = count - max_chars;
+    let tail: String = s.chars().skip(skip).collect();
+    format!("…{}", tail.trim_start())
 }
 
 fn wl_copy(bytes: &[u8]) -> Result<(), String> {
@@ -133,7 +153,7 @@ fn inject_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn begin_recording(state: &AppState) -> Result<(), String> {
+fn begin_recording(app: &AppHandle, state: &AppState) -> Result<(), String> {
     let mut guard = state.recording.lock().map_err(|_| "State lock failed")?;
     if guard.is_some() {
         return Ok(());
@@ -148,6 +168,8 @@ fn begin_recording(state: &AppState) -> Result<(), String> {
     let en_model = state.en_model.clone();
     let bn_model = state.bn_model.clone();
     let lid = state.lid.clone();
+    let preview_enabled = state.live_preview.load(Ordering::Relaxed);
+    let app_handle = app.clone();
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
@@ -165,12 +187,21 @@ fn begin_recording(state: &AppState) -> Result<(), String> {
         let sample_rate = config.sample_rate().0;
         let raw_samples = Arc::new(Mutex::new(Vec::<f32>::new()));
         let buf_ref = raw_samples.clone();
+        let mic_level_bits = Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits()));
+        let lvl_f32 = mic_level_bits.clone();
+        let lvl_i16 = mic_level_bits.clone();
         let err_fn = |err| eprintln!("Audio input error: {err}");
 
         let stream = match config.sample_format() {
             SampleFormat::F32 => device.build_input_stream(
                 &config.into(),
                 move |data: &[f32], _| {
+                    if !data.is_empty() {
+                        let sum_sq: f32 = data.iter().map(|s| s * s).sum();
+                        let rms = (sum_sq / data.len() as f32).sqrt();
+                        let norm = (rms * 9.0).clamp(0.0, 1.0);
+                        lvl_f32.store(norm.to_bits(), Ordering::Relaxed);
+                    }
                     if let Ok(mut b) = buf_ref.lock() {
                         b.extend_from_slice(data);
                     }
@@ -181,6 +212,13 @@ fn begin_recording(state: &AppState) -> Result<(), String> {
             SampleFormat::I16 => device.build_input_stream(
                 &config.into(),
                 move |data: &[i16], _| {
+                    if !data.is_empty() {
+                        let scale = i16::MAX as f32;
+                        let sum_sq: f32 = data.iter().map(|&s| { let f = s as f32 / scale; f * f }).sum();
+                        let rms = (sum_sq / data.len() as f32).sqrt();
+                        let norm = (rms * 9.0).clamp(0.0, 1.0);
+                        lvl_i16.store(norm.to_bits(), Ordering::Relaxed);
+                    }
                     if let Ok(mut b) = buf_ref.lock() {
                         b.extend(data.iter().map(|&s| s as f32 / i16::MAX as f32));
                     }
@@ -194,10 +232,107 @@ fn begin_recording(state: &AppState) -> Result<(), String> {
 
         stream.play().map_err(|e| format!("Stream play error: {e}"))?;
 
+        // Optional live streaming preview (only for the floating pill; never types into apps)
+        let mut preview_lang = active_lang
+            .lock()
+            .map(|g| if g.as_str() == "bn" { "bn" } else { "en" })
+            .unwrap_or("en")
+            .to_string();
+        let mut preview_session: Option<tinyasr::Session<'_>> = if preview_enabled {
+            let m = if preview_lang == "bn" { &bn_model } else { &en_model };
+            tinyasr::Session::new(m, &preview_lang, Default::default()).ok()
+        } else {
+            None
+        };
+        let mut preview_committed = String::new();
+        let mut preview_cursor = 0usize;
+        let mut last_preview = Instant::now();
+        let min_chunk_samples = (sample_rate as usize * channels) / 2; // ~500ms
+
+        let _ = app_handle.emit("live-preview", "");
+
+        let mut smooth_level = 0.0f32;
         while !stop_flag.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(25));
+            thread::sleep(Duration::from_millis(35));
+            let target = f32::from_bits(mic_level_bits.load(Ordering::Relaxed));
+            smooth_level = if target > smooth_level {
+                smooth_level * 0.35 + target * 0.65 // fast attack
+            } else {
+                smooth_level * 0.72 + target * 0.28 // smooth decay
+            };
+            let _ = app_handle.emit("mic-level", smooth_level);
+
+            if preview_enabled && last_preview.elapsed() >= Duration::from_millis(550) {
+                // Re-sync preview session if user pressed F10 mid-recording
+                let current_lang = active_lang
+                    .lock()
+                    .map(|g| if g.as_str() == "bn" { "bn" } else { "en" })
+                    .unwrap_or("en")
+                    .to_string();
+                if current_lang != preview_lang {
+                    preview_lang = current_lang;
+                    preview_committed.clear();
+                    let m = if preview_lang == "bn" { &bn_model } else { &en_model };
+                    preview_session = tinyasr::Session::new(m, &preview_lang, Default::default()).ok();
+                }
+
+                let chunk: Vec<f32> = if let Ok(buf) = raw_samples.lock() {
+                    if buf.len().saturating_sub(preview_cursor) >= min_chunk_samples {
+                        let end = buf.len() - (buf.len() % channels);
+                        if end > preview_cursor {
+                            let slice = buf[preview_cursor..end].to_vec();
+                            preview_cursor = end;
+                            slice
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+
+                if !chunk.is_empty() {
+                    if let Some(ref mut sess) = preview_session {
+                        let chunk_16k = to_mono_16k(&chunk, channels, sample_rate);
+                        let mut partial = String::new();
+                        for ev in sess.push(&chunk_16k) {
+                            match ev {
+                                tinyasr::Event::Commit(words) => {
+                                    append_words(&mut preview_committed, &words);
+                                }
+                                tinyasr::Event::Replace(words) => {
+                                    preview_committed.clear();
+                                    append_words(&mut preview_committed, &words);
+                                }
+                                tinyasr::Event::Partial { open, tail } => {
+                                    partial.clear();
+                                    append_words(&mut partial, &open);
+                                    append_words(&mut partial, &tail);
+                                }
+                                _ => {}
+                            }
+                        }
+                        let mut display = preview_committed.clone();
+                        if !partial.is_empty() {
+                            if !display.is_empty() {
+                                display.push(' ');
+                            }
+                            display.push_str(&partial);
+                        }
+                        let trimmed = display.trim();
+                        if !trimmed.is_empty() {
+                            let _ = app_handle.emit("live-preview", tail_chars(trimmed, 36));
+                        }
+                    }
+                }
+                last_preview = Instant::now();
+            }
         }
         drop(stream);
+        drop(preview_session);
+        let _ = app_handle.emit("mic-level", 0.0f32);
 
         let captured = raw_samples
             .lock()
@@ -206,7 +341,7 @@ fn begin_recording(state: &AppState) -> Result<(), String> {
         let audio_16k = to_mono_16k(&captured, channels, sample_rate);
 
         let audio_secs = audio_16k.len() as f32 / tinyasr::SAMPLE_RATE as f32;
-        let t_start = std::time::Instant::now();
+        let t_start = Instant::now();
 
         // Read the latest selected language AFTER speaking finishes (so F10 works even mid-recording!)
         let mode = active_lang
@@ -214,7 +349,6 @@ fn begin_recording(state: &AppState) -> Result<(), String> {
             .map(|g| g.clone())
             .unwrap_or_else(|_| "en".to_string());
 
-        // Pick language automatically using only the first 8 seconds of audio
         let detected_lang = if mode == "auto" {
             let lid_len = audio_16k.len().min(tinyasr::SAMPLE_RATE as usize * 8);
             let candidates = ["en", "bn"];
@@ -245,10 +379,8 @@ fn begin_recording(state: &AppState) -> Result<(), String> {
         };
 
         let lid_ms = t_start.elapsed().as_millis();
-        let t_asr = std::time::Instant::now();
+        let t_asr = Instant::now();
 
-        // Use beam = 2 when custom hotwords are active so biasing can pick them;
-        // otherwise keep greedy beam = 1 for maximum speed.
         let beam = if hotwords.is_empty() { 1 } else { 4 };
         let mut tr = tinyasr::Transcription::new(&models, detected_lang, beam)
             .map_err(|e| format!("TinyASR transcription error ({detected_lang}): {e}"))?;
@@ -268,7 +400,7 @@ fn begin_recording(state: &AppState) -> Result<(), String> {
 
         let asr_ms = t_asr.elapsed().as_millis();
         println!(
-            "[Voice Typer] Audio: {audio_secs:.1}s | LID: {lid_ms}ms | ASR: {asr_ms}ms (beam={beam}, hotwords={})",
+            "[Voice Typer] Audio: {audio_secs:.1}s | LID: {lid_ms}ms | ASR: {asr_ms}ms (beam={beam}, hotwords={}, preview={preview_enabled})",
             hotwords.len()
         );
 
@@ -340,8 +472,21 @@ fn set_hotwords(raw: String, state: State<AppState>) -> Result<usize, String> {
 }
 
 #[tauri::command]
-fn start_recording(state: State<AppState>) -> Result<(), String> {
-    begin_recording(&state)
+fn get_live_preview(state: State<AppState>) -> bool {
+    state.live_preview.load(Ordering::Relaxed)
+}
+
+#[tauri::command]
+fn set_live_preview(enabled: bool, state: State<AppState>) -> bool {
+    state.live_preview.store(enabled, Ordering::Relaxed);
+    let _ = std::fs::write(PREVIEW_FILE, if enabled { "1" } else { "0" });
+    println!("[Voice Typer] Live preview in pill: {enabled}");
+    enabled
+}
+
+#[tauri::command]
+fn start_recording(app: AppHandle, state: State<AppState>) -> Result<(), String> {
+    begin_recording(&app, &state)
 }
 
 #[tauri::command]
@@ -374,6 +519,67 @@ fn set_overlay_visible(app: &AppHandle, visible: bool) {
     }
 }
 
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "show", "Open Settings", true, None::<&str>)?;
+    let lang_item = MenuItem::with_id(app, "toggle_lang", "Switch EN / BN", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit Voice Typer", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show_item, &lang_item, &quit_item])?;
+
+    let mut builder = TrayIconBuilder::new()
+        .menu(&menu)
+        .tooltip("Voice Typer (F9: Dictate | F10: EN/BN)")
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.unminimize();
+                    let _ = win.set_focus();
+                }
+            }
+            "toggle_lang" => {
+                let state = app.state::<AppState>();
+                let is_rec = state.recording.lock().map(|g| g.is_some()).unwrap_or(false);
+                if let Ok(mut guard) = state.active_lang.lock() {
+                    let next = if guard.as_str() == "bn" { "en" } else { "bn" };
+                    *guard = next.to_string();
+                    println!("[Voice Typer] Tray switched language -> {next}");
+                    if !is_rec {
+                        set_overlay_visible(app, true);
+                        let app_emit = app.clone();
+                        let next_str = next.to_string();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(35));
+                            let _ = app_emit.emit("lang-changed", next_str);
+                            let _ = app_emit.emit("hotkey-status", "lang-flash");
+                        });
+                        let app_hide = app.clone();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(900));
+                            let st = app_hide.state::<AppState>();
+                            let now_rec = st.recording.lock().map(|g| g.is_some()).unwrap_or(false);
+                            if !now_rec {
+                                set_overlay_visible(&app_hide, false);
+                            }
+                        });
+                    } else {
+                        let _ = app.emit("lang-changed", next);
+                    }
+                }
+            }
+            "quit" => {
+                app.exit(0);
+            }
+            _ => {}
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+
+    let _tray = builder.build(app)?;
+    Ok(())
+}
+
 fn spawn_hotkey_watcher(app: AppHandle) {
     thread::spawn(move || {
         let path = Path::new(TOGGLE_FILE);
@@ -396,16 +602,17 @@ fn spawn_hotkey_watcher(app: AppHandle) {
                             let _ = app_emit.emit("lang-changed", next_str);
                             let _ = app_emit.emit("hotkey-status", "lang-flash");
                         });
-                        let app_clone = app.clone();
-                        let state_clone = app.clone();
+                        let app_hide = app.clone();
                         thread::spawn(move || {
                             thread::sleep(Duration::from_millis(900));
-                            let st = state_clone.state::<AppState>();
+                            let st = app_hide.state::<AppState>();
                             let now_rec = st.recording.lock().map(|g| g.is_some()).unwrap_or(false);
                             if !now_rec {
-                                set_overlay_visible(&app_clone, false);
+                                set_overlay_visible(&app_hide, false);
                             }
                         });
+                    } else {
+                        let _ = app.emit("lang-changed", next);
                     }
                 }
             }
@@ -423,12 +630,13 @@ fn spawn_hotkey_watcher(app: AppHandle) {
                         .active_lang
                         .lock()
                         .map(|g| g.clone())
-                        .unwrap_or_else(|_| "auto".to_string());
-                    if let Err(e) = begin_recording(&state) {
+                        .unwrap_or_else(|_| "en".to_string());
+                    if let Err(e) = begin_recording(&app, &state) {
                         eprintln!("Start error: {e}");
                     } else {
                         println!("[Voice Typer] Listening ({mode})...");
                         let _ = app.emit("lang-changed", mode);
+                        let _ = app.emit("live-preview", "");
                         let _ = app.emit("hotkey-status", "recording");
                         set_overlay_visible(&app, true);
                     }
@@ -439,6 +647,7 @@ fn spawn_hotkey_watcher(app: AppHandle) {
                         Ok(text) => {
                             let _ = app.emit("hotkey-status", "done");
                             let _ = app.emit("transcript-done", text.clone());
+                            let _ = app.emit("live-preview", "");
                             // Hide pill FIRST and give GNOME Wayland 250ms to restore cursor focus
                             set_overlay_visible(&app, false);
                             thread::sleep(Duration::from_millis(250));
@@ -488,7 +697,11 @@ pub fn run() {
         .expect("Failed to attach Silero VAD to TinyLID");
 
     let hotwords = load_hotwords();
-    println!("[Voice Typer] Loaded {} custom word(s)", hotwords.len());
+    let live_preview = load_live_preview();
+    println!(
+        "[Voice Typer] Loaded {} custom word(s) | Live preview: {live_preview}",
+        hotwords.len()
+    );
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -498,17 +711,29 @@ pub fn run() {
             lid: Arc::new(Mutex::new(lid)),
             active_lang: Arc::new(Mutex::new("en".to_string())),
             hotwords: Mutex::new(hotwords),
+            live_preview: Arc::new(AtomicBool::new(live_preview)),
             recording: Mutex::new(None),
         })
         .setup(|app| {
+            setup_tray(app.handle())?;
             spawn_hotkey_watcher(app.handle().clone());
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    let _ = window.hide();
+                    api.prevent_close();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_language,
             set_language,
             get_hotwords,
             set_hotwords,
+            get_live_preview,
+            set_live_preview,
             start_recording,
             stop_recording
         ])

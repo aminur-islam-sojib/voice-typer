@@ -247,9 +247,9 @@ body.overlay-mode {
 
 .g-bar {
   width: 3.5px;
-  height: 6px;
+  height: 5px;
   border-radius: 999px;
-  animation: gWaveBounce 1.05s ease-in-out infinite;
+  transition: height 70ms ease-out, opacity 70ms ease-out;
 }
 
 .g-bar:nth-child(1) { background: #4285F4; animation-delay: 0.00s; }
