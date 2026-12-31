@@ -88,6 +88,8 @@ export function SettingsPanel() {
   const [selectedMic, setSelectedMic] = useState("");
   const [health, setHealth] = useState<SystemHealth | null>(null);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [downloadingKey, setDownloadingKey] = useState("");
+  const [downloadErr, setDownloadErr] = useState("");
 
   const loadDiagnostics = () => {
     invoke<SystemHealth>("get_system_health")
@@ -163,12 +165,26 @@ export function SettingsPanel() {
     window.setTimeout(() => setCopiedId(""), 1400);
   };
 
-  const healthRows = health
+  const handleDownload = (key: string) => {
+    setDownloadErr("");
+    setDownloadingKey(key);
+    invoke<string>("download_model", { key })
+      .then(() => {
+        flashSaved("Model downloaded");
+        loadDiagnostics();
+      })
+      .catch((err) => {
+        setDownloadErr(String(err));
+      })
+      .finally(() => setDownloadingKey(""));
+  };
+
+  const healthRows: { label: string; ok: boolean; dlKey?: string; size?: string }[] = health
     ? [
-        { label: "English model (en-ru-uk.tzf)", ok: health.en_model },
-        { label: "Bangla model (bn.tzf)", ok: health.bn_model },
-        { label: "Silero VAD (silero_vad.onnx)", ok: health.vad_model },
-        { label: "TinyLID (tinylid.bin)", ok: health.lid_model },
+        { label: "English model (en-ru-uk.tzf)", ok: health.en_model, dlKey: "en", size: "33 MB" },
+        { label: "Bangla model (bn.tzf)", ok: health.bn_model, dlKey: "bn", size: "36 MB" },
+        { label: "Silero VAD (silero_vad.onnx)", ok: health.vad_model, dlKey: "vad", size: "2 MB" },
+        { label: "TinyLID (tinylid.bin)", ok: health.lid_model, dlKey: "lid", size: "4 MB" },
         { label: "wl-clipboard (wl-copy / wl-paste)", ok: health.wl_clipboard },
         { label: "ydotool (Wayland Ctrl+V)", ok: health.ydotool },
       ]
@@ -641,13 +657,31 @@ export function SettingsPanel() {
                 {healthRows.map((row) => (
                   <div className="vt-health-item" key={row.label}>
                     <span>{row.label}</span>
-                    <span className={`vt-status ${row.ok ? "ok" : "miss"}`}>
-                      <span className="vt-status-dot" />
-                      {row.ok ? "Ready" : "Missing"}
-                    </span>
+                    {!row.ok && row.dlKey ? (
+                      <button
+                        className="vt-btn vt-btn-primary"
+                        style={{ padding: "5px 12px", fontSize: 12 }}
+                        disabled={downloadingKey !== ""}
+                        onClick={() => handleDownload(row.dlKey!)}
+                      >
+                        {downloadingKey === row.dlKey
+                          ? "Downloading..."
+                          : `Download (${row.size})`}
+                      </button>
+                    ) : (
+                      <span className={`vt-status ${row.ok ? "ok" : "miss"}`}>
+                        <span className="vt-status-dot" />
+                        {row.ok ? "Ready" : "Missing"}
+                      </span>
+                    )}
                   </div>
                 ))}
               </div>
+              {downloadErr && (
+                <div style={{ marginTop: 12, fontSize: 12.5, color: "#fca5a5" }}>
+                  {downloadErr}
+                </div>
+              )}
             </section>
           </>
         )}

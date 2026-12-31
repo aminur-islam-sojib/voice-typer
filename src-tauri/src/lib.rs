@@ -15,8 +15,8 @@ use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 const TOGGLE_FILE: &str = "/tmp/voice-typer.toggle";
 const LANG_TOGGLE_FILE: &str = "/tmp/voice-typer.lang";
-const HOTWORDS_FILE: &str = "../models/hotwords.txt";
-const PREVIEW_FILE: &str = "../models/live_preview.txt";
+// vt_model_file("hotwords.txt") now resolved via vt_model_file("hotwords.txt")
+// vt_model_file("live_preview.txt") now resolved via vt_model_file("live_preview.txt")
 
 struct RecordingHandle {
     stop: Arc<AtomicBool>,
@@ -24,9 +24,9 @@ struct RecordingHandle {
 }
 
 struct AppState {
-    en_model: Arc<tinyasr::Models>,
-    bn_model: Arc<tinyasr::Models>,
-    lid: Arc<Mutex<tinyasr::lid::Model>>,
+    en_model: Arc<Mutex<Option<Arc<tinyasr::Models>>>>,
+    bn_model: Arc<Mutex<Option<Arc<tinyasr::Models>>>>,
+    lid: Arc<Mutex<Option<Arc<Mutex<tinyasr::lid::Model>>>>>,
     active_lang: Arc<Mutex<String>>, // "auto", "en", or "bn"
     hotwords: Mutex<Vec<String>>,
     live_preview: Arc<AtomicBool>,
@@ -41,13 +41,13 @@ fn parse_hotwords(raw: &str) -> Vec<String> {
 }
 
 fn load_hotwords() -> Vec<String> {
-    std::fs::read_to_string(HOTWORDS_FILE)
+    std::fs::read_to_string(vt_model_file("hotwords.txt"))
         .map(|s| parse_hotwords(&s))
         .unwrap_or_default()
 }
 
 fn load_live_preview() -> bool {
-    std::fs::read_to_string(PREVIEW_FILE)
+    std::fs::read_to_string(vt_model_file("live_preview.txt"))
         .map(|s| s.trim() != "0")
         .unwrap_or(true)
 }
@@ -167,9 +167,24 @@ fn begin_recording(app: &AppHandle, state: &AppState) -> Result<(), String> {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
-    let en_model = state.en_model.clone();
-    let bn_model = state.bn_model.clone();
-    let lid = state.lid.clone();
+    let en_model = state
+        .en_model
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .ok_or("English model not downloaded yet — open Audio & System to download it.")?;
+    let bn_model = state
+        .bn_model
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .ok_or("Bangla model not downloaded yet — open Audio & System to download it.")?;
+    let lid = state
+        .lid
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .ok_or("TinyLID / VAD model not downloaded yet — open Audio & System to download it.")?;
     let preview_enabled = state.live_preview.load(Ordering::Relaxed);
     let app_handle = app.clone();
 
@@ -467,7 +482,7 @@ fn get_hotwords(state: State<AppState>) -> Result<String, String> {
 #[tauri::command]
 fn set_hotwords(raw: String, state: State<AppState>) -> Result<usize, String> {
     let parsed = parse_hotwords(&raw);
-    let _ = std::fs::write(HOTWORDS_FILE, parsed.join("\n"));
+    let _ = std::fs::write(vt_model_file("hotwords.txt"), parsed.join("\n"));
     let count = parsed.len();
     *state.hotwords.lock().map_err(|_| "State lock failed")? = parsed;
     println!("[Voice Typer] Saved {count} custom word(s)");
@@ -482,7 +497,7 @@ fn get_live_preview(state: State<AppState>) -> bool {
 #[tauri::command]
 fn set_live_preview(enabled: bool, state: State<AppState>) -> bool {
     state.live_preview.store(enabled, Ordering::Relaxed);
-    let _ = std::fs::write(PREVIEW_FILE, if enabled { "1" } else { "0" });
+    let _ = std::fs::write(vt_model_file("live_preview.txt"), if enabled { "1" } else { "0" });
     println!("[Voice Typer] Live preview in pill: {enabled}");
     enabled
 }
@@ -711,7 +726,7 @@ impl Default for AppSettings {
 }
 
 fn vt_settings_path() -> std::path::PathBuf {
-    std::path::PathBuf::from("../models/settings.json")
+    vt_model_file("settings.json")
 }
 
 fn vt_load_settings() -> AppSettings {
@@ -772,8 +787,7 @@ fn save_settings(app: tauri::AppHandle, state: tauri::State<AppState>, settings:
     std::fs::write(vt_settings_path(), json).map_err(|e| e.to_string())?;
 
     // Keep existing live_preview.txt toggle in sync
-    let _ = std::fs::write(
-        "../models/live_preview.txt",
+    let _ = std::fs::write(vt_model_file("live_preview.txt"),
         if settings.live_preview { "1" } else { "0" },
     );
 
@@ -800,14 +814,14 @@ fn preview_overlay(app: tauri::AppHandle, position: String) -> Result<(), String
 
 #[tauri::command]
 fn get_hotwords_text() -> String {
-    std::fs::read_to_string("../models/hotwords.txt").unwrap_or_default()
+    std::fs::read_to_string(vt_model_file("hotwords.txt")).unwrap_or_default()
 }
 
 #[tauri::command]
 fn save_hotwords_text(text: String, state: tauri::State<AppState>) -> Result<(), String> {
     if let Ok(mut list) = state.hotwords.lock() { *list = parse_hotwords(&text); }
-    let _ = std::fs::create_dir_all("../models");
-    std::fs::write("../models/hotwords.txt", text).map_err(|e| e.to_string())
+    let _ = Ok::<(), std::io::Error>(());
+    std::fs::write(vt_model_file("hotwords.txt"), text).map_err(|e| e.to_string())
 }
 // === end voice-typer: settings_v1 ===
 
@@ -841,10 +855,10 @@ fn vt_cmd_exists(name: &str) -> bool {
 #[tauri::command]
 fn get_system_health() -> SystemHealth {
     SystemHealth {
-        en_model: std::path::Path::new("../models/en-ru-uk.tzf").exists(),
-        bn_model: std::path::Path::new("../models/bn.tzf").exists(),
-        vad_model: std::path::Path::new("../models/silero_vad.onnx").exists(),
-        lid_model: std::path::Path::new("../models/tinylid.bin").exists(),
+        en_model: vt_model_file("en-ru-uk.tzf").as_path().exists(),
+        bn_model: vt_model_file("bn.tzf").as_path().exists(),
+        vad_model: vt_model_file("silero_vad.onnx").as_path().exists(),
+        lid_model: vt_model_file("tinylid.bin").as_path().exists(),
         wl_clipboard: vt_cmd_exists("wl-copy") && vt_cmd_exists("wl-paste"),
         ydotool: vt_cmd_exists("ydotool"),
     }
@@ -930,7 +944,7 @@ fn list_microphones() -> Vec<String> {
 
 #[tauri::command]
 fn get_selected_mic() -> String {
-    std::fs::read_to_string("../models/mic.txt")
+    std::fs::read_to_string(vt_model_file("mic.txt"))
         .unwrap_or_default()
         .trim()
         .to_string()
@@ -938,12 +952,12 @@ fn get_selected_mic() -> String {
 
 #[tauri::command]
 fn save_selected_mic(name: String) -> Result<(), String> {
-    let _ = std::fs::create_dir_all("../models");
-    std::fs::write("../models/mic.txt", name.trim()).map_err(|e| e.to_string())
+    let _ = Ok::<(), std::io::Error>(());
+    std::fs::write(vt_model_file("mic.txt"), name.trim()).map_err(|e| e.to_string())
 }
 
 fn vt_history_path() -> std::path::PathBuf {
-    std::path::PathBuf::from("../models/history.json")
+    vt_model_file("history.json")
 }
 
 #[allow(dead_code)]
@@ -975,7 +989,7 @@ pub fn vt_push_history(text: &str, lang: &str) {
     );
     items.truncate(20);
     if let Ok(json) = serde_json::to_string_pretty(&items) {
-        let _ = std::fs::create_dir_all("../models");
+        let _ = Ok::<(), std::io::Error>(());
         let _ = std::fs::write(vt_history_path(), json);
     }
 }
@@ -990,7 +1004,7 @@ fn get_history() -> Vec<HistoryEntry> {
 
 #[tauri::command]
 fn clear_history() -> Result<(), String> {
-    let _ = std::fs::create_dir_all("../models");
+    let _ = Ok::<(), std::io::Error>(());
     std::fs::write(vt_history_path(), "[]").map_err(|e| e.to_string())
 }
 // === end voice-typer: settings_v2 ===
@@ -1099,29 +1113,189 @@ fn spawn_enter_key_watcher(app: AppHandle) {
 }
 // === end voice-typer: evdev_enter_v1 ===
 
-pub fn run() {
-    let vad_bytes = std::fs::read("../models/silero_vad.onnx")
-        .expect("Failed to read ../models/silero_vad.onnx");
-    let lid_bytes = std::fs::read("../models/tinylid.bin")
-        .expect("Failed to read ../models/tinylid.bin");
 
+// === voice-typer: deb_paths_v1 ===
+fn vt_models_dir() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let dir = base.join("voice-typer").join("models");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn vt_model_file(name: &str) -> std::path::PathBuf {
+    vt_models_dir().join(name)
+}
+// === end voice-typer: deb_paths_v1 ===
+
+
+// === voice-typer: model_downloader_v1 ===
+#[tauri::command]
+async fn download_model(app: AppHandle, key: String) -> Result<String, String> {
+    let (url, out_name) = match key.as_str() {
+        "en" => (
+            "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/en-ru-uk.tzf.gz",
+            "en-ru-uk.tzf",
+        ),
+        "bn" => (
+            "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/bn.tzf.gz",
+            "bn.tzf",
+        ),
+        "vad" => (
+            "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz",
+            "silero_vad.onnx",
+        ),
+        "lid" => (
+            "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/tinylid.bin.gz",
+            "tinylid.bin",
+        ),
+        _ => return Err(format!("Unknown model key: {key}")),
+    };
+
+    let dir = {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")));
+        if let Some(b) = base {
+            let xdg = b.join("voice-typer").join("models");
+            if xdg.exists() || !std::path::Path::new("../models").exists() {
+                xdg
+            } else {
+                std::path::PathBuf::from("../models")
+            }
+        } else {
+            std::path::PathBuf::from("../models")
+        }
+    };
+    let _ = std::fs::create_dir_all(&dir);
+
+    let gz_path = dir.join(format!("{out_name}.gz"));
+    let out_path = dir.join(out_name);
+    let tmp_path = dir.join(format!("{out_name}.tmp"));
+    let url_s = url.to_string();
+    let out_s = out_name.to_string();
+
+    tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        println!("[Voice Typer] Downloading {out_s} ...");
+        let dl = std::process::Command::new("curl")
+            .args(["-fL", "--retry", "2", "-o"])
+            .arg(&gz_path)
+            .arg(&url_s)
+            .output()
+            .map_err(|e| format!("Failed to run curl: {e}"))?;
+
+        if !dl.status.success() {
+            let _ = std::fs::remove_file(&gz_path);
+            let err = String::from_utf8_lossy(&dl.stderr);
+            return Err(format!("Download failed: {}", err.trim()));
+        }
+
+        let gz_out = std::process::Command::new("gzip")
+            .args(["-dc"])
+            .arg(&gz_path)
+            .output()
+            .map_err(|e| format!("Failed to run gzip: {e}"))?;
+
+        if !gz_out.status.success() {
+            let _ = std::fs::remove_file(&gz_path);
+            return Err("Failed to decompress model (.gz)".to_string());
+        }
+
+        std::fs::write(&tmp_path, &gz_out.stdout)
+            .map_err(|e| format!("Failed to write {out_s}: {e}"))?;
+        std::fs::rename(&tmp_path, &out_path)
+            .map_err(|e| format!("Failed to finalize {out_s}: {e}"))?;
+        let _ = std::fs::remove_file(&gz_path);
+
+        println!("[Voice Typer] Saved {out_s} -> {}", out_path.display());
+        Ok(out_s)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    vt_reload_models(&app);
+    Ok(key)
+}
+// === end voice-typer: model_downloader_v1 ===
+
+
+// === voice-typer: optional_models_v1 ===
+fn vt_load_models_opt() -> (
+    Option<Arc<tinyasr::Models>>,
+    Option<Arc<tinyasr::Models>>,
+    Option<Arc<Mutex<tinyasr::lid::Model>>>,
+) {
     let threads = std::thread::available_parallelism()
         .map(|n| n.get().min(4))
         .unwrap_or(2);
-    println!("[Voice Typer] Using {threads} CPU threads for TinyASR");
 
-    let mut en_model = tinyasr::Models::load_file("../models/en-ru-uk.tzf", "../models/silero_vad.onnx")
-        .expect("Failed to load English TinyASR model from ../models/en-ru-uk.tzf");
-    en_model.set_threads(threads);
+    let vad_path = vt_model_file("silero_vad.onnx");
+    let en_path = vt_model_file("en-ru-uk.tzf");
+    let bn_path = vt_model_file("bn.tzf");
+    let lid_path = vt_model_file("tinylid.bin");
 
-    let mut bn_model = tinyasr::Models::load_file("../models/bn.tzf", "../models/silero_vad.onnx")
-        .expect("Failed to load Bangla TinyASR model from ../models/bn.tzf");
-    bn_model.set_threads(threads);
+    let en_model = if en_path.exists() && vad_path.exists() {
+        tinyasr::Models::load_file(&en_path, &vad_path)
+            .ok()
+            .map(|mut m| {
+                m.set_threads(threads);
+                Arc::new(m)
+            })
+    } else {
+        None
+    };
 
-    let mut lid = tinyasr::lid::Model::from_bytes(&lid_bytes)
-        .expect("Failed to load TinyLID model from ../models/tinylid.bin");
-    lid.set_vad(&vad_bytes)
-        .expect("Failed to attach Silero VAD to TinyLID");
+    let bn_model = if bn_path.exists() && vad_path.exists() {
+        tinyasr::Models::load_file(&bn_path, &vad_path)
+            .ok()
+            .map(|mut m| {
+                m.set_threads(threads);
+                Arc::new(m)
+            })
+    } else {
+        None
+    };
+
+    let lid = if lid_path.exists() && vad_path.exists() {
+        let vad_bytes = std::fs::read(&vad_path).ok();
+        let lid_bytes = std::fs::read(&lid_path).ok();
+        match (vad_bytes, lid_bytes) {
+            (Some(vb), Some(lb)) => tinyasr::lid::Model::from_bytes(&lb)
+                .ok()
+                .and_then(|mut l| l.set_vad(&vb).ok().map(|_| Arc::new(Mutex::new(l)))),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    println!(
+        "[Voice Typer] Models loaded -> EN: {}, BN: {}, LID: {} ({threads} threads)",
+        en_model.is_some(),
+        bn_model.is_some(),
+        lid.is_some()
+    );
+    (en_model, bn_model, lid)
+}
+
+fn vt_reload_models(app: &AppHandle) {
+    let (en, bn, lid) = vt_load_models_opt();
+    let st = app.state::<AppState>();
+    if let Ok(mut g) = st.en_model.lock() {
+        *g = en;
+    }
+    if let Ok(mut g) = st.bn_model.lock() {
+        *g = bn;
+    }
+    if let Ok(mut g) = st.lid.lock() {
+        *g = lid;
+    }
+}
+// === end voice-typer: optional_models_v1 ===
+
+pub fn run() {
+    let (en_model, bn_model, lid) = vt_load_models_opt();
 
     let hotwords = load_hotwords();
     let live_preview = load_live_preview();
@@ -1133,8 +1307,8 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(AppState {
-            en_model: Arc::new(en_model),
-            bn_model: Arc::new(bn_model),
+            en_model: Arc::new(Mutex::new(en_model)),
+            bn_model: Arc::new(Mutex::new(bn_model)),
             lid: Arc::new(Mutex::new(lid)),
             active_lang: Arc::new(Mutex::new("en".to_string())),
             hotwords: Mutex::new(hotwords),
@@ -1164,7 +1338,7 @@ pub fn run() {
             get_live_preview,
             set_live_preview,
             start_recording,
-            stop_recording, toggle_from_overlay, get_settings, save_settings, preview_overlay, get_hotwords_text, save_hotwords_text, get_system_health, list_microphones, get_selected_mic, save_selected_mic, get_history, clear_history,
+            stop_recording, toggle_from_overlay, get_settings, save_settings, preview_overlay, get_hotwords_text, save_hotwords_text, get_system_health, list_microphones, get_selected_mic, save_selected_mic, get_history, clear_history, download_model,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
