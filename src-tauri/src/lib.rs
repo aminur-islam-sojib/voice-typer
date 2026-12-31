@@ -12,6 +12,7 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 const TOGGLE_FILE: &str = "/tmp/voice-typer.toggle";
+const HOTWORDS_FILE: &str = "../models/hotwords.txt";
 
 struct RecordingHandle {
     stop: Arc<AtomicBool>,
@@ -23,7 +24,21 @@ struct AppState {
     bn_model: Arc<tinyasr::Models>,
     lid: Arc<Mutex<tinyasr::lid::Model>>,
     active_lang: Mutex<String>, // "auto", "en", or "bn"
+    hotwords: Mutex<Vec<String>>,
     recording: Mutex<Option<RecordingHandle>>,
+}
+
+fn parse_hotwords(raw: &str) -> Vec<String> {
+    raw.split([',', '\n'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn load_hotwords() -> Vec<String> {
+    std::fs::read_to_string(HOTWORDS_FILE)
+        .map(|s| parse_hotwords(&s))
+        .unwrap_or_default()
 }
 
 /// Convert interleaved multi-channel audio at `src_rate` to mono 16 kHz f32.
@@ -128,6 +143,11 @@ fn begin_recording(state: &AppState) -> Result<(), String> {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_else(|_| "auto".to_string());
+    let hotwords = state
+        .hotwords
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
     let en_model = state.en_model.clone();
     let bn_model = state.bn_model.clone();
     let lid = state.lid.clone();
@@ -188,17 +208,21 @@ fn begin_recording(state: &AppState) -> Result<(), String> {
             .clone();
         let audio_16k = to_mono_16k(&captured, channels, sample_rate);
 
-        // Pick language automatically when in "auto" mode
+        let audio_secs = audio_16k.len() as f32 / tinyasr::SAMPLE_RATE as f32;
+        let t_start = std::time::Instant::now();
+
+        // Pick language automatically using only the first 8 seconds of audio
         let detected_lang = if mode == "auto" {
+            let lid_len = audio_16k.len().min(tinyasr::SAMPLE_RATE as usize * 8);
             let candidates = ["en", "bn"];
             let result = lid
                 .lock()
                 .ok()
-                .and_then(|m| m.detect(&audio_16k, &candidates));
+                .and_then(|m| m.detect(&audio_16k[..lid_len], &candidates));
             match result {
                 Some((code, prob)) => {
                     println!("[Voice Typer] Auto-detected: {code} ({:.0}%)", prob * 100.0);
-                    if code == "bn" { "bn" } else { "en" }
+                    if code == "bn" && prob >= 0.72 { "bn" } else { "en" }
                 }
                 None => {
                     println!("[Voice Typer] Auto-detect unsure, defaulting to en");
@@ -217,20 +241,33 @@ fn begin_recording(state: &AppState) -> Result<(), String> {
             en_model
         };
 
-        let mut session = tinyasr::Session::new(&models, detected_lang, Default::default())
-            .map_err(|e| format!("TinyASR session error ({detected_lang}): {e}"))?;
+        let lid_ms = t_start.elapsed().as_millis();
+        let t_asr = std::time::Instant::now();
+
+        // Use beam = 2 when custom hotwords are active so biasing can pick them;
+        // otherwise keep greedy beam = 1 for maximum speed.
+        let beam = if hotwords.is_empty() { 1 } else { 2 };
+        let mut tr = tinyasr::Transcription::new(&models, detected_lang, beam)
+            .map_err(|e| format!("TinyASR transcription error ({detected_lang}): {e}"))?;
+
+        if !hotwords.is_empty() {
+            let refs: Vec<&str> = hotwords.iter().map(|s| s.as_str()).collect();
+            tr.set_context_phrases(&refs, tinyasr::DEFAULT_CONTEXT_SCORE);
+        }
+
+        tr.push(&audio_16k);
+        tr.finish();
 
         let mut transcript = String::new();
-        for event in session.push(&audio_16k).into_iter().chain(session.finish()) {
-            match event {
-                tinyasr::Event::Commit(words) => append_words(&mut transcript, &words),
-                tinyasr::Event::Replace(words) => {
-                    transcript.clear();
-                    append_words(&mut transcript, &words);
-                }
-                _ => {}
-            }
+        for words in tr {
+            append_words(&mut transcript, &words);
         }
+
+        let asr_ms = t_asr.elapsed().as_millis();
+        println!(
+            "[Voice Typer] Audio: {audio_secs:.1}s | LID: {lid_ms}ms | ASR: {asr_ms}ms (beam={beam}, hotwords={})",
+            hotwords.len()
+        );
 
         Ok(transcript.trim().to_string())
     });
@@ -281,6 +318,22 @@ fn set_language(lang: String, app: AppHandle, state: State<AppState>) -> Result<
     println!("[Voice Typer] Mode switched to: {normalized}");
     let _ = app.emit("lang-changed", normalized.clone());
     Ok(normalized)
+}
+
+#[tauri::command]
+fn get_hotwords(state: State<AppState>) -> Result<String, String> {
+    let list = state.hotwords.lock().map_err(|_| "State lock failed")?;
+    Ok(list.join(", "))
+}
+
+#[tauri::command]
+fn set_hotwords(raw: String, state: State<AppState>) -> Result<usize, String> {
+    let parsed = parse_hotwords(&raw);
+    let _ = std::fs::write(HOTWORDS_FILE, parsed.join("\n"));
+    let count = parsed.len();
+    *state.hotwords.lock().map_err(|_| "State lock failed")? = parsed;
+    println!("[Voice Typer] Saved {count} custom word(s)");
+    Ok(count)
 }
 
 #[tauri::command]
@@ -382,15 +435,26 @@ pub fn run() {
     let lid_bytes = std::fs::read("../models/tinylid.bin")
         .expect("Failed to read ../models/tinylid.bin");
 
-    let en_model = tinyasr::Models::load_file("../models/en-ru-uk.tzf", "../models/silero_vad.onnx")
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(4))
+        .unwrap_or(2);
+    println!("[Voice Typer] Using {threads} CPU threads for TinyASR");
+
+    let mut en_model = tinyasr::Models::load_file("../models/en-ru-uk.tzf", "../models/silero_vad.onnx")
         .expect("Failed to load English TinyASR model from ../models/en-ru-uk.tzf");
-    let bn_model = tinyasr::Models::load_file("../models/bn.tzf", "../models/silero_vad.onnx")
+    en_model.set_threads(threads);
+
+    let mut bn_model = tinyasr::Models::load_file("../models/bn.tzf", "../models/silero_vad.onnx")
         .expect("Failed to load Bangla TinyASR model from ../models/bn.tzf");
+    bn_model.set_threads(threads);
 
     let mut lid = tinyasr::lid::Model::from_bytes(&lid_bytes)
         .expect("Failed to load TinyLID model from ../models/tinylid.bin");
     lid.set_vad(&vad_bytes)
         .expect("Failed to attach Silero VAD to TinyLID");
+
+    let hotwords = load_hotwords();
+    println!("[Voice Typer] Loaded {} custom word(s)", hotwords.len());
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -399,6 +463,7 @@ pub fn run() {
             bn_model: Arc::new(bn_model),
             lid: Arc::new(Mutex::new(lid)),
             active_lang: Mutex::new("auto".to_string()),
+            hotwords: Mutex::new(hotwords),
             recording: Mutex::new(None),
         })
         .setup(|app| {
@@ -408,6 +473,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_language,
             set_language,
+            get_hotwords,
+            set_hotwords,
             start_recording,
             stop_recording
         ])

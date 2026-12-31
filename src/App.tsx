@@ -65,6 +65,8 @@ function OverlayPill() {
 
 function MainApp() {
   const [mode, setMode] = useState<Mode>("auto");
+  const [hotwords, setHotwords] = useState("");
+  const [savedMsg, setSavedMsg] = useState("");
   const [recording, setRecording] = useState(false);
   const [processing, setProcessing] = useState(false);
   const [text, setText] = useState("");
@@ -73,6 +75,10 @@ function MainApp() {
   useEffect(() => {
     invoke<string>("get_language")
       .then((l) => setMode(normalizeMode(l)))
+      .catch(() => {});
+
+    invoke<string>("get_hotwords")
+      .then((hw) => setHotwords(hw))
       .catch(() => {});
 
     const unlistenStatus = listen<string>("hotkey-status", (event) => {
@@ -108,6 +114,18 @@ function MainApp() {
     try {
       const updated = await invoke<string>("set_language", { lang: next });
       setMode(normalizeMode(updated));
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  async function saveHotwords() {
+    setError("");
+    setSavedMsg("");
+    try {
+      const count = await invoke<number>("set_hotwords", { raw: hotwords });
+      setSavedMsg(`Saved ${count} word${count === 1 ? "" : "s"} ✓`);
+      setTimeout(() => setSavedMsg(""), 2000);
     } catch (err) {
       setError(String(err));
     }
@@ -206,6 +224,42 @@ function MainApp() {
         </button>
       </div>
 
+      <div
+        style={{
+          marginTop: "1.25rem",
+          padding: "0.85rem 1rem",
+          borderRadius: "8px",
+          background: "rgba(255,255,255,0.06)",
+          textAlign: "left",
+        }}
+      >
+        <label
+          style={{ display: "block", fontSize: "0.85rem", marginBottom: "0.4rem" }}
+        >
+          <strong>Custom Words</strong> (comma-separated, improves spelling):
+        </label>
+        <div style={{ display: "flex", gap: "0.5rem" }}>
+          <input
+            type="text"
+            value={hotwords}
+            onChange={(e) => setHotwords(e.target.value)}
+            placeholder="Sojib Ahmed, Softvence, Next.js, TypeScript"
+            style={{ flex: 1, padding: "0.45rem 0.65rem" }}
+          />
+          <button
+            onClick={saveHotwords}
+            style={{ padding: "0.45rem 0.9rem", cursor: "pointer" }}
+          >
+            Save
+          </button>
+        </div>
+        {savedMsg && (
+          <p style={{ color: "#52c41a", fontSize: "0.8rem", marginTop: "0.35rem" }}>
+            {savedMsg}
+          </p>
+        )}
+      </div>
+
       {error && (
         <p style={{ color: "#ff6b6b", marginTop: "1rem" }}>{error}</p>
       )}
@@ -213,7 +267,7 @@ function MainApp() {
       {text && (
         <div
           style={{
-            marginTop: "1.5rem",
+            marginTop: "1.25rem",
             padding: "1rem",
             borderRadius: "8px",
             background: "rgba(255,255,255,0.08)",

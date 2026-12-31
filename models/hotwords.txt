@@ -1,0 +1,4 @@
+Sojib Ahmed
+Softvence
+Next.js
+TypeScript
