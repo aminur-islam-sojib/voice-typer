@@ -802,6 +802,129 @@ fn save_hotwords_text(text: String) -> Result<(), String> {
 }
 // === end voice-typer: settings_v1 ===
 
+
+// === voice-typer: settings_v2 ===
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct SystemHealth {
+    pub en_model: bool,
+    pub bn_model: bool,
+    pub vad_model: bool,
+    pub lid_model: bool,
+    pub wl_clipboard: bool,
+    pub ydotool: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+pub struct HistoryEntry {
+    pub text: String,
+    pub lang: String,
+    pub timestamp: String,
+}
+
+fn vt_cmd_exists(name: &str) -> bool {
+    std::process::Command::new("which")
+        .arg(name)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn get_system_health() -> SystemHealth {
+    SystemHealth {
+        en_model: std::path::Path::new("../models/en-ru-uk.tzf").exists(),
+        bn_model: std::path::Path::new("../models/bn.tzf").exists(),
+        vad_model: std::path::Path::new("../models/silero_vad.onnx").exists(),
+        lid_model: std::path::Path::new("../models/tinylid.bin").exists(),
+        wl_clipboard: vt_cmd_exists("wl-copy") && vt_cmd_exists("wl-paste"),
+        ydotool: vt_cmd_exists("ydotool"),
+    }
+}
+
+#[tauri::command]
+fn list_microphones() -> Vec<String> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let host = cpal::default_host();
+    let mut names = Vec::new();
+    if let Ok(devices) = host.input_devices() {
+        for dev in devices {
+            if let Ok(name) = dev.name() {
+                if !name.is_empty() && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names
+}
+
+#[tauri::command]
+fn get_selected_mic() -> String {
+    std::fs::read_to_string("../models/mic.txt")
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+#[tauri::command]
+fn save_selected_mic(name: String) -> Result<(), String> {
+    let _ = std::fs::create_dir_all("../models");
+    std::fs::write("../models/mic.txt", name.trim()).map_err(|e| e.to_string())
+}
+
+fn vt_history_path() -> std::path::PathBuf {
+    std::path::PathBuf::from("../models/history.json")
+}
+
+#[allow(dead_code)]
+pub fn vt_push_history(text: &str, lang: &str) {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let mut items: Vec<HistoryEntry> = std::fs::read_to_string(vt_history_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let ts = std::process::Command::new("date")
+        .arg("+%H:%M · %b %d")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| "just now".to_string());
+
+    items.insert(
+        0,
+        HistoryEntry {
+            text: clean.to_string(),
+            lang: lang.to_uppercase(),
+            timestamp: ts,
+        },
+    );
+    items.truncate(20);
+    if let Ok(json) = serde_json::to_string_pretty(&items) {
+        let _ = std::fs::create_dir_all("../models");
+        let _ = std::fs::write(vt_history_path(), json);
+    }
+}
+
+#[tauri::command]
+fn get_history() -> Vec<HistoryEntry> {
+    std::fs::read_to_string(vt_history_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn clear_history() -> Result<(), String> {
+    let _ = std::fs::create_dir_all("../models");
+    std::fs::write(vt_history_path(), "[]").map_err(|e| e.to_string())
+}
+// === end voice-typer: settings_v2 ===
+
 pub fn run() {
     let vad_bytes = std::fs::read("../models/silero_vad.onnx")
         .expect("Failed to read ../models/silero_vad.onnx");
@@ -865,7 +988,7 @@ pub fn run() {
             get_live_preview,
             set_live_preview,
             start_recording,
-            stop_recording, toggle_from_overlay, get_settings, save_settings, preview_overlay, get_hotwords_text, save_hotwords_text,
+            stop_recording, toggle_from_overlay, get_settings, save_settings, preview_overlay, get_hotwords_text, save_hotwords_text, get_system_health, list_microphones, get_selected_mic, save_selected_mic, get_history, clear_history,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

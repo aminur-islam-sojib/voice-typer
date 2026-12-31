@@ -11,7 +11,22 @@ export interface AppSettings {
   restore_clipboard: boolean;
 }
 
-type Tab = "appearance" | "shortcuts" | "language";
+interface SystemHealth {
+  en_model: boolean;
+  bn_model: boolean;
+  vad_model: boolean;
+  lid_model: boolean;
+  wl_clipboard: boolean;
+  ydotool: boolean;
+}
+
+interface HistoryEntry {
+  text: string;
+  lang: string;
+  timestamp: string;
+}
+
+type Tab = "appearance" | "shortcuts" | "language" | "history" | "system";
 
 const DEFAULT_SETTINGS: AppSettings = {
   pill_position: "bottom-center",
@@ -54,7 +69,30 @@ export function SettingsPanel() {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [hotwords, setHotwords] = useState("");
   const [savedMsg, setSavedMsg] = useState("");
-  const [copiedCmd, setCopiedCmd] = useState("");
+  const [copiedId, setCopiedId] = useState("");
+
+  const [mics, setMics] = useState<string[]>([]);
+  const [selectedMic, setSelectedMic] = useState("");
+  const [health, setHealth] = useState<SystemHealth | null>(null);
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
+
+  const loadDiagnostics = () => {
+    invoke<SystemHealth>("get_system_health")
+      .then((h) => setHealth(h))
+      .catch(() => {});
+    invoke<string[]>("list_microphones")
+      .then((list) => setMics(list))
+      .catch(() => {});
+    invoke<string>("get_selected_mic")
+      .then((m) => setSelectedMic(m))
+      .catch(() => {});
+  };
+
+  const loadHistory = () => {
+    invoke<HistoryEntry[]>("get_history")
+      .then((items) => setHistory(items))
+      .catch(() => {});
+  };
 
   useEffect(() => {
     invoke<AppSettings>("get_settings")
@@ -63,6 +101,8 @@ export function SettingsPanel() {
     invoke<string>("get_hotwords_text")
       .then((t) => setHotwords(t))
       .catch(() => {});
+    loadDiagnostics();
+    loadHistory();
   }, []);
 
   const flashSaved = (msg = "Saved") => {
@@ -88,11 +128,38 @@ export function SettingsPanel() {
       .catch(() => flashSaved("Save failed"));
   };
 
+  const changeMic = (name: string) => {
+    setSelectedMic(name);
+    invoke("save_selected_mic", { name })
+      .then(() => flashSaved("Microphone saved"))
+      .catch(() => flashSaved("Save failed"));
+  };
+
+  const clearHistory = () => {
+    invoke("clear_history")
+      .then(() => {
+        setHistory([]);
+        flashSaved("History cleared");
+      })
+      .catch(() => flashSaved("Failed"));
+  };
+
   const copyText = (value: string, id: string) => {
     navigator.clipboard.writeText(value).catch(() => {});
-    setCopiedCmd(id);
-    window.setTimeout(() => setCopiedCmd(""), 1400);
+    setCopiedId(id);
+    window.setTimeout(() => setCopiedId(""), 1400);
   };
+
+  const healthRows = health
+    ? [
+        { label: "English model (en-ru-uk.tzf)", ok: health.en_model },
+        { label: "Bangla model (bn.tzf)", ok: health.bn_model },
+        { label: "Silero VAD (silero_vad.onnx)", ok: health.vad_model },
+        { label: "TinyLID (tinylid.bin)", ok: health.lid_model },
+        { label: "wl-clipboard (wl-copy / wl-paste)", ok: health.wl_clipboard },
+        { label: "ydotool (Wayland Ctrl+V)", ok: health.ydotool },
+      ]
+    : [];
 
   return (
     <div className="vt-shell">
@@ -129,6 +196,24 @@ export function SettingsPanel() {
           >
             Language &amp; Words
           </button>
+          <button
+            className={`vt-nav-btn ${tab === "history" ? "active" : ""}`}
+            onClick={() => {
+              setTab("history");
+              loadHistory();
+            }}
+          >
+            History
+          </button>
+          <button
+            className={`vt-nav-btn ${tab === "system" ? "active" : ""}`}
+            onClick={() => {
+              setTab("system");
+              loadDiagnostics();
+            }}
+          >
+            Audio &amp; System
+          </button>
         </nav>
 
         <div className="vt-sidebar-foot">
@@ -149,6 +234,8 @@ export function SettingsPanel() {
               {tab === "appearance" && "Pill & Appearance"}
               {tab === "shortcuts" && "Shortcuts & Behavior"}
               {tab === "language" && "Language & Custom Words"}
+              {tab === "history" && "Recent Transcriptions"}
+              {tab === "system" && "Audio & System Health"}
             </h1>
             <p>
               {tab === "appearance" &&
@@ -157,6 +244,10 @@ export function SettingsPanel() {
                 "Control how you start, switch languages, stop, and paste text."}
               {tab === "language" &&
                 "Set your default dictation mode and boost accuracy for custom names."}
+              {tab === "history" &&
+                "Recover your latest pasted dictations anytime with one click."}
+              {tab === "system" &&
+                "Select your microphone and verify required models and Wayland tools."}
             </p>
           </div>
           {savedMsg && <span className="vt-save-pill">{savedMsg}</span>}
@@ -251,7 +342,7 @@ export function SettingsPanel() {
                   className="vt-btn"
                   onClick={() => copyText("touch /tmp/voice-typer.toggle", "f9")}
                 >
-                  {copiedCmd === "f9" ? "Copied" : "Copy"}
+                  {copiedId === "f9" ? "Copied" : "Copy"}
                 </button>
               </div>
 
@@ -270,7 +361,7 @@ export function SettingsPanel() {
                   className="vt-btn"
                   onClick={() => copyText("touch /tmp/voice-typer.lang", "f10")}
                 >
-                  {copiedCmd === "f10" ? "Copied" : "Copy"}
+                  {copiedId === "f10" ? "Copied" : "Copy"}
                 </button>
               </div>
 
@@ -380,6 +471,108 @@ export function SettingsPanel() {
                 onChange={(e) => setHotwords(e.target.value)}
                 placeholder={"Tauri\nTinyASR\nTypeScript\nNext.js\nDhaka"}
               />
+            </section>
+          </>
+        )}
+
+        {tab === "history" && (
+          <section className="vt-card">
+            <div className="vt-card-head">
+              <div>
+                <div className="vt-card-title">Saved Locally (last 20)</div>
+                <div className="vt-card-desc">
+                  Stored only in models/history.json — never leaves your PC.
+                </div>
+              </div>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button className="vt-btn" onClick={loadHistory}>
+                  Refresh
+                </button>
+                {history.length > 0 && (
+                  <button className="vt-btn" onClick={clearHistory}>
+                    Clear All
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {history.length === 0 ? (
+              <div className="vt-empty">
+                No transcriptions logged yet. Wire <code>vt_push_history(&amp;text, &amp;lang)</code>{" "}
+                right after pasting in <code>lib.rs</code> to automatically fill this list.
+              </div>
+            ) : (
+              <div className="vt-history-list">
+                {history.map((item, idx) => (
+                  <div className="vt-history-item" key={`${item.timestamp}-${idx}`}>
+                    <div className="vt-history-meta">
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <span className="vt-badge">{item.lang}</span>
+                        <span className="vt-history-time">{item.timestamp}</span>
+                      </div>
+                      <button
+                        className="vt-btn"
+                        onClick={() => copyText(item.text, `hist-${idx}`)}
+                      >
+                        {copiedId === `hist-${idx}` ? "Copied" : "Copy"}
+                      </button>
+                    </div>
+                    <div className="vt-history-text">{item.text}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {tab === "system" && (
+          <>
+            <section className="vt-card">
+              <div className="vt-card-head">
+                <div>
+                  <div className="vt-card-title">Input Microphone</div>
+                  <div className="vt-card-desc">
+                    Detected live via cpal. Saved to models/mic.txt.
+                  </div>
+                </div>
+                <button className="vt-btn" onClick={loadDiagnostics}>
+                  Refresh
+                </button>
+              </div>
+              <select
+                className="vt-select"
+                value={selectedMic}
+                onChange={(e) => changeMic(e.target.value)}
+              >
+                <option value="">System Default Microphone</option>
+                {mics.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+            </section>
+
+            <section className="vt-card">
+              <div className="vt-card-head">
+                <div>
+                  <div className="vt-card-title">System Health</div>
+                  <div className="vt-card-desc">
+                    Quick check for local models and Wayland clipboard/paste tools.
+                  </div>
+                </div>
+              </div>
+              <div className="vt-health-grid">
+                {healthRows.map((row) => (
+                  <div className="vt-health-item" key={row.label}>
+                    <span>{row.label}</span>
+                    <span className={`vt-status ${row.ok ? "ok" : "miss"}`}>
+                      <span className="vt-status-dot" />
+                      {row.ok ? "Ready" : "Missing"}
+                    </span>
+                  </div>
+                ))}
+              </div>
             </section>
           </>
         )}
