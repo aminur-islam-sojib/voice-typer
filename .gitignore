@@ -22,3 +22,12 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Voice Typer local assets & models
+models/
+tinyasr/
+*.tzf
+*.onnx
+*.bin
+*.gz
+src-tauri/target/
