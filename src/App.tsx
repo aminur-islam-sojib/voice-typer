@@ -3,20 +3,26 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import "./App.css";
 
-type Lang = "en" | "bn";
+type Mode = "auto" | "en" | "bn";
+
+function normalizeMode(v: string): Mode {
+  if (v === "bn") return "bn";
+  if (v === "en") return "en";
+  return "auto";
+}
 
 function OverlayPill() {
   const [status, setStatus] = useState<"recording" | "processing" | "done">(
     "recording"
   );
-  const [lang, setLang] = useState<Lang>("en");
+  const [mode, setMode] = useState<Mode>("auto");
 
   useEffect(() => {
     document.documentElement.classList.add("overlay-mode");
     document.body.classList.add("overlay-mode");
 
     invoke<string>("get_language")
-      .then((l) => setLang(l === "bn" ? "bn" : "en"))
+      .then((l) => setMode(normalizeMode(l)))
       .catch(() => {});
 
     const unlistenStatus = listen<string>("hotkey-status", (event) => {
@@ -30,7 +36,7 @@ function OverlayPill() {
     });
 
     const unlistenLang = listen<string>("lang-changed", (event) => {
-      setLang(event.payload === "bn" ? "bn" : "en");
+      setMode(normalizeMode(event.payload));
     });
 
     return () => {
@@ -39,7 +45,7 @@ function OverlayPill() {
     };
   }, []);
 
-  const badge = lang === "bn" ? "বাং" : "EN";
+  const badge = mode === "bn" ? "বাং" : mode === "en" ? "EN" : "AUTO";
   const label =
     status === "recording"
       ? `Listening (${badge})`
@@ -58,7 +64,7 @@ function OverlayPill() {
 }
 
 function MainApp() {
-  const [lang, setLang] = useState<Lang>("en");
+  const [mode, setMode] = useState<Mode>("auto");
   const [recording, setRecording] = useState(false);
   const [processing, setProcessing] = useState(false);
   const [text, setText] = useState("");
@@ -66,7 +72,7 @@ function MainApp() {
 
   useEffect(() => {
     invoke<string>("get_language")
-      .then((l) => setLang(l === "bn" ? "bn" : "en"))
+      .then((l) => setMode(normalizeMode(l)))
       .catch(() => {});
 
     const unlistenStatus = listen<string>("hotkey-status", (event) => {
@@ -87,7 +93,7 @@ function MainApp() {
     });
 
     const unlistenLang = listen<string>("lang-changed", (event) => {
-      setLang(event.payload === "bn" ? "bn" : "en");
+      setMode(normalizeMode(event.payload));
     });
 
     return () => {
@@ -97,11 +103,11 @@ function MainApp() {
     };
   }, []);
 
-  async function switchLang(next: Lang) {
+  async function switchMode(next: Mode) {
     setError("");
     try {
       const updated = await invoke<string>("set_language", { lang: next });
-      setLang(updated === "bn" ? "bn" : "en");
+      setMode(normalizeMode(updated));
     } catch (err) {
       setError(String(err));
     }
@@ -133,6 +139,8 @@ function MainApp() {
     border: "1px solid #3b82f6",
   };
 
+  const modeLabel = mode === "bn" ? "বাংলা" : mode === "en" ? "EN" : "AUTO";
+
   return (
     <main className="container">
       <h1>Voice Typer</h1>
@@ -146,23 +154,34 @@ function MainApp() {
         }}
       >
         <button
-          onClick={() => switchLang("en")}
+          onClick={() => switchMode("auto")}
           disabled={recording || processing}
           style={{
             padding: "0.45rem 1.1rem",
             cursor: "pointer",
-            ...(lang === "en" ? activeBtnStyle : {}),
+            ...(mode === "auto" ? activeBtnStyle : {}),
+          }}
+        >
+          Auto
+        </button>
+        <button
+          onClick={() => switchMode("en")}
+          disabled={recording || processing}
+          style={{
+            padding: "0.45rem 1.1rem",
+            cursor: "pointer",
+            ...(mode === "en" ? activeBtnStyle : {}),
           }}
         >
           EN
         </button>
         <button
-          onClick={() => switchLang("bn")}
+          onClick={() => switchMode("bn")}
           disabled={recording || processing}
           style={{
             padding: "0.45rem 1.1rem",
             cursor: "pointer",
-            ...(lang === "bn" ? activeBtnStyle : {}),
+            ...(mode === "bn" ? activeBtnStyle : {}),
           }}
         >
           বাংলা
@@ -180,10 +199,10 @@ function MainApp() {
           }}
         >
           {recording
-            ? `⏹ Stop & Transcribe (${lang === "bn" ? "বাংলা" : "EN"})`
+            ? `⏹ Stop & Transcribe (${modeLabel})`
             : processing
             ? "Transcribing..."
-            : `🎤 Start Recording (${lang === "bn" ? "বাংলা" : "EN"})`}
+            : `🎤 Start Recording (${modeLabel})`}
         </button>
       </div>
 

@@ -21,7 +21,8 @@ struct RecordingHandle {
 struct AppState {
     en_model: Arc<tinyasr::Models>,
     bn_model: Arc<tinyasr::Models>,
-    active_lang: Mutex<String>,
+    lid: Arc<Mutex<tinyasr::lid::Model>>,
+    active_lang: Mutex<String>, // "auto", "en", or "bn"
     recording: Mutex<Option<RecordingHandle>>,
 }
 
@@ -122,16 +123,14 @@ fn begin_recording(state: &AppState) -> Result<(), String> {
         return Ok(());
     }
 
-    let lang = state
+    let mode = state
         .active_lang
         .lock()
         .map(|g| g.clone())
-        .unwrap_or_else(|_| "en".to_string());
-    let models = if lang == "bn" {
-        state.bn_model.clone()
-    } else {
-        state.en_model.clone()
-    };
+        .unwrap_or_else(|_| "auto".to_string());
+    let en_model = state.en_model.clone();
+    let bn_model = state.bn_model.clone();
+    let lid = state.lid.clone();
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
@@ -189,8 +188,37 @@ fn begin_recording(state: &AppState) -> Result<(), String> {
             .clone();
         let audio_16k = to_mono_16k(&captured, channels, sample_rate);
 
-        let mut session = tinyasr::Session::new(&models, &lang, Default::default())
-            .map_err(|e| format!("TinyASR session error ({lang}): {e}"))?;
+        // Pick language automatically when in "auto" mode
+        let detected_lang = if mode == "auto" {
+            let candidates = ["en", "bn"];
+            let result = lid
+                .lock()
+                .ok()
+                .and_then(|m| m.detect(&audio_16k, &candidates));
+            match result {
+                Some((code, prob)) => {
+                    println!("[Voice Typer] Auto-detected: {code} ({:.0}%)", prob * 100.0);
+                    if code == "bn" { "bn" } else { "en" }
+                }
+                None => {
+                    println!("[Voice Typer] Auto-detect unsure, defaulting to en");
+                    "en"
+                }
+            }
+        } else if mode == "bn" {
+            "bn"
+        } else {
+            "en"
+        };
+
+        let models = if detected_lang == "bn" {
+            bn_model
+        } else {
+            en_model
+        };
+
+        let mut session = tinyasr::Session::new(&models, detected_lang, Default::default())
+            .map_err(|e| format!("TinyASR session error ({detected_lang}): {e}"))?;
 
         let mut transcript = String::new();
         for event in session.push(&audio_16k).into_iter().chain(session.finish()) {
@@ -245,11 +273,12 @@ fn get_language(state: State<AppState>) -> Result<String, String> {
 fn set_language(lang: String, app: AppHandle, state: State<AppState>) -> Result<String, String> {
     let normalized = match lang.as_str() {
         "bn" => "bn",
-        _ => "en",
+        "en" => "en",
+        _ => "auto",
     }
     .to_string();
     *state.active_lang.lock().map_err(|_| "State lock failed")? = normalized.clone();
-    println!("[Voice Typer] Language switched to: {normalized}");
+    println!("[Voice Typer] Mode switched to: {normalized}");
     let _ = app.emit("lang-changed", normalized.clone());
     Ok(normalized)
 }
@@ -303,16 +332,16 @@ fn spawn_hotkey_watcher(app: AppHandle) {
                     .unwrap_or(false);
 
                 if !is_recording {
-                    let lang = state
+                    let mode = state
                         .active_lang
                         .lock()
                         .map(|g| g.clone())
-                        .unwrap_or_else(|_| "en".to_string());
+                        .unwrap_or_else(|_| "auto".to_string());
                     if let Err(e) = begin_recording(&state) {
                         eprintln!("Start error: {e}");
                     } else {
-                        println!("[Voice Typer] Listening ({lang})...");
-                        let _ = app.emit("lang-changed", lang);
+                        println!("[Voice Typer] Listening ({mode})...");
+                        let _ = app.emit("lang-changed", mode);
                         let _ = app.emit("hotkey-status", "recording");
                         set_overlay_visible(&app, true);
                     }
@@ -348,17 +377,28 @@ fn spawn_hotkey_watcher(app: AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let vad_bytes = std::fs::read("../models/silero_vad.onnx")
+        .expect("Failed to read ../models/silero_vad.onnx");
+    let lid_bytes = std::fs::read("../models/tinylid.bin")
+        .expect("Failed to read ../models/tinylid.bin");
+
     let en_model = tinyasr::Models::load_file("../models/en-ru-uk.tzf", "../models/silero_vad.onnx")
         .expect("Failed to load English TinyASR model from ../models/en-ru-uk.tzf");
     let bn_model = tinyasr::Models::load_file("../models/bn.tzf", "../models/silero_vad.onnx")
         .expect("Failed to load Bangla TinyASR model from ../models/bn.tzf");
+
+    let mut lid = tinyasr::lid::Model::from_bytes(&lid_bytes)
+        .expect("Failed to load TinyLID model from ../models/tinylid.bin");
+    lid.set_vad(&vad_bytes)
+        .expect("Failed to attach Silero VAD to TinyLID");
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(AppState {
             en_model: Arc::new(en_model),
             bn_model: Arc::new(bn_model),
-            active_lang: Mutex::new("en".to_string()),
+            lid: Arc::new(Mutex::new(lid)),
+            active_lang: Mutex::new("auto".to_string()),
             recording: Mutex::new(None),
         })
         .setup(|app| {
