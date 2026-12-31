@@ -19,7 +19,7 @@ function applyOverlayWavePalette(theme: string) {
   palette.forEach((c, i) => root.setProperty(`--vt-bar-${i}`, c));
 
   // Direct style update on common wave bar selectors inside the floating pill
-  const selectors = [".wave-bar", ".pill-wave span", ".wave span", "[data-bar]"];
+  const selectors = [".g-bar", ".wave-bar", ".pill-wave span", ".wave span", "[data-bar]"];
   for (const sel of selectors) {
     const els = document.querySelectorAll<HTMLElement>(sel);
     if (els.length >= 4) {

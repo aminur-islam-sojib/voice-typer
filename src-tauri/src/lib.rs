@@ -517,6 +517,7 @@ fn set_overlay_visible(app: &AppHandle, visible: bool) {
         if visible {
         vt_position_overlay(app, &vt_load_settings().pill_position);
             let _ = win.show();
+
         } else {
             let _ = win.hide();
         }
@@ -679,6 +680,7 @@ fn spawn_hotkey_watcher(app: AppHandle) {
 
 #[tauri::command]
 fn toggle_from_overlay() -> Result<(), String> {
+    println!("[Voice Typer] Enter pressed on overlay -> stopping");
     std::fs::write("/tmp/voice-typer.toggle", "").map_err(|e| e.to_string())
 }
 
@@ -931,6 +933,110 @@ fn clear_history() -> Result<(), String> {
     std::fs::write(vt_history_path(), "[]").map_err(|e| e.to_string())
 }
 // === end voice-typer: settings_v2 ===
+
+
+// === voice-typer: evdev_enter_v1 ===
+#[cfg(target_os = "linux")]
+fn spawn_enter_key_watcher(app: AppHandle) {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    std::thread::spawn(move || {
+        // Non-blocking read-only flag on Linux (O_NONBLOCK = 0x800)
+        const O_NONBLOCK: i32 = 0x800;
+        const EV_KEY: u16 = 1;
+        const KEY_ENTER: u16 = 28;
+        const KEY_KPENTER: u16 = 96;
+
+        let open_event_devices = || -> Vec<std::fs::File> {
+            let mut devs = Vec::new();
+            if let Ok(entries) = std::fs::read_dir("/dev/input") {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if !name.starts_with("event") {
+                        continue;
+                    }
+                    if let Ok(f) = std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(O_NONBLOCK)
+                        .open(&path)
+                    {
+                        devs.push(f);
+                    }
+                }
+            }
+            devs
+        };
+
+        let mut active_devs: Vec<std::fs::File> = Vec::new();
+        let mut was_recording = false;
+        let mut buf = [0u8; 24];
+
+        loop {
+            let is_rec = app
+                .state::<AppState>()
+                .recording
+                .lock()
+                .map(|g| g.is_some())
+                .unwrap_or(false);
+            let enabled = vt_load_settings().enter_to_stop;
+
+            if !is_rec || !enabled {
+                if was_recording {
+                    active_devs.clear();
+                    was_recording = false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                continue;
+            }
+
+            if !was_recording {
+                active_devs = open_event_devices();
+                // Drain any buffered old key events so F9 doesn't cause a false trigger
+                for f in &mut active_devs {
+                    while f.read(&mut buf).unwrap_or(0) == 24 {}
+                }
+                was_recording = true;
+                println!(
+                    "[Voice Typer] Enter-to-stop armed ({} input device(s))",
+                    active_devs.len()
+                );
+            }
+
+            let mut triggered = false;
+            for f in &mut active_devs {
+                while f.read(&mut buf).unwrap_or(0) == 24 {
+                    let ev_type = u16::from_ne_bytes([buf[16], buf[17]]);
+                    let ev_code = u16::from_ne_bytes([buf[18], buf[19]]);
+                    let ev_value = i32::from_ne_bytes([buf[20], buf[21], buf[22], buf[23]]);
+                    if ev_type == EV_KEY
+                        && (ev_code == KEY_ENTER || ev_code == KEY_KPENTER)
+                        && ev_value == 1
+                    {
+                        triggered = true;
+                        break;
+                    }
+                }
+                if triggered {
+                    break;
+                }
+            }
+
+            if triggered {
+                println!("[Voice Typer] Enter detected -> stopping & pasting");
+                let _ = std::fs::write("/tmp/voice-typer.toggle", "");
+                active_devs.clear();
+                was_recording = false;
+                // Debounce so the toggle doesn't fire twice
+                std::thread::sleep(std::time::Duration::from_millis(650));
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+    });
+}
+// === end voice-typer: evdev_enter_v1 ===
 
 pub fn run() {
     let vad_bytes = std::fs::read("../models/silero_vad.onnx")
