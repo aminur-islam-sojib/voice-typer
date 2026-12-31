@@ -852,13 +852,74 @@ fn get_system_health() -> SystemHealth {
 
 #[tauri::command]
 fn list_microphones() -> Vec<String> {
-    use cpal::traits::{DeviceTrait, HostTrait};
-    let host = cpal::default_host();
+    // On Debian/GNOME (PipeWire/PulseAudio), read the real friendly mic names
+    // (skipping speaker ".monitor" loopbacks).
     let mut names = Vec::new();
+    if let Ok(out) = std::process::Command::new("pactl")
+        .args(["list", "sources"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut is_monitor = false;
+            let mut desc: Option<String> = None;
+
+            let flush = |is_mon: bool, d: &mut Option<String>, list: &mut Vec<String>| {
+                if !is_mon {
+                    if let Some(name) = d.take() {
+                        let clean = name.trim().to_string();
+                        if !clean.is_empty() && !list.contains(&clean) {
+                            list.push(clean);
+                        }
+                    }
+                } else {
+                    *d = None;
+                }
+            };
+
+            for line in text.lines() {
+                let t = line.trim();
+                if t.starts_with("Source #") {
+                    flush(is_monitor, &mut desc, &mut names);
+                    is_monitor = false;
+                    desc = None;
+                } else if let Some(rest) = t.strip_prefix("Name:") {
+                    if rest.trim().ends_with(".monitor") {
+                        is_monitor = true;
+                    }
+                } else if let Some(rest) = t.strip_prefix("Description:") {
+                    let val = rest.trim();
+                    if val.to_lowercase().starts_with("monitor of ") {
+                        is_monitor = true;
+                    } else {
+                        desc = Some(val.to_string());
+                    }
+                }
+            }
+            flush(is_monitor, &mut desc, &mut names);
+        }
+    }
+
+    if !names.is_empty() {
+        return names;
+    }
+
+    // Fallback: filtered cpal input devices (hide noisy virtual ALSA aliases)
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let skip = [
+        "null", "discard", "surround", "iec958", "hdmi", "spdif",
+        "samplerate", "speexrate", "lavrate", "upmix", "vdownmix",
+        "dmix", "dsnoop", "usbstream", "oss",
+    ];
+    let host = cpal::default_host();
     if let Ok(devices) = host.input_devices() {
         for dev in devices {
             if let Ok(name) = dev.name() {
-                if !name.is_empty() && !names.contains(&name) {
+                let low = name.to_lowercase();
+                if !name.is_empty()
+                    && !skip.iter().any(|k| low.contains(k))
+                    && !names.contains(&name)
+                {
                     names.push(name);
                 }
             }

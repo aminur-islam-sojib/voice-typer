@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "voice-typer",
+  "productName": "Voice Typer",
   "version": "0.1.0",
   "identifier": "com.sadiq.voice-typer",
   "build": {
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "voice-typer",
+        "title": "Voice Typer",
         "width": 800,
         "height": 600
       },

@@ -1,3 +1,23 @@
+/* edge-to-edge main window reset */
+html:not(.overlay-mode),
+body:not(.overlay-mode) {
+  margin: 0 !important;
+  padding: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  overflow: hidden !important;
+  background: #04060d !important;
+}
+
+body:not(.overlay-mode) #root {
+  margin: 0 !important;
+  padding: 0 !important;
+  max-width: none !important;
+  width: 100vw !important;
+  height: 100vh !important;
+  text-align: left !important;
+}
+
 /* Voice Typer — Aurora Obsidian Glass Theme */
 .vt-shell {
   --bg: #04060d;
@@ -684,4 +704,22 @@
   text-align: center;
   color: var(--muted);
   font-size: 13px;
+}
+
+/* dark native select popup fix */
+.vt-shell {
+  color-scheme: dark;
+}
+
+.vt-select {
+  color-scheme: dark;
+  background-color: #0e1324 !important;
+  color: #f3f5ff !important;
+  cursor: pointer;
+}
+
+.vt-select option,
+.vt-select optgroup {
+  background-color: #0e1324 !important;
+  color: #f3f5ff !important;
 }
