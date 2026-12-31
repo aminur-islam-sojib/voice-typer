@@ -13,6 +13,25 @@ function normalizeMode(v: string): Mode {
 }
 
 function OverlayPill() {
+  /* enter-to-stop */
+  useEffect(() => {
+    let stopped = false;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Enter" && !e.repeat && !e.isComposing && !stopped) {
+        e.preventDefault();
+        e.stopPropagation();
+        stopped = true;
+        invoke("toggle_from_overlay").catch(() => {});
+        // Reset guard shortly after so the next recording session works cleanly
+        window.setTimeout(() => {
+          stopped = false;
+        }, 800);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   const [status, setStatus] = useState<PillStatus>("recording");
   const [mode, setMode] = useState<Mode>("en");
   const [preview, setPreview] = useState("");

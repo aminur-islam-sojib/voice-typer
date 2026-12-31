@@ -672,6 +672,12 @@ fn spawn_hotkey_watcher(app: AppHandle) {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+
+#[tauri::command]
+fn toggle_from_overlay() -> Result<(), String> {
+    std::fs::write("/tmp/voice-typer.toggle", "").map_err(|e| e.to_string())
+}
+
 pub fn run() {
     let vad_bytes = std::fs::read("../models/silero_vad.onnx")
         .expect("Failed to read ../models/silero_vad.onnx");
@@ -735,7 +741,7 @@ pub fn run() {
             get_live_preview,
             set_live_preview,
             start_recording,
-            stop_recording
+            stop_recording, toggle_from_overlay,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
