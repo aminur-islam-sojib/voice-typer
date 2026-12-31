@@ -1,12 +1,78 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import "./App.css";
 
-function App() {
+function OverlayPill() {
+  const [status, setStatus] = useState<"recording" | "processing" | "done">(
+    "recording"
+  );
+
+  useEffect(() => {
+    document.documentElement.classList.add("overlay-mode");
+    document.body.classList.add("overlay-mode");
+
+    const unlisten = listen<string>("hotkey-status", (event) => {
+      if (
+        event.payload === "recording" ||
+        event.payload === "processing" ||
+        event.payload === "done"
+      ) {
+        setStatus(event.payload);
+      }
+    });
+
+    return () => {
+      unlisten.then((fn) => fn());
+    };
+  }, []);
+
+  const label =
+    status === "recording"
+      ? "Listening..."
+      : status === "processing"
+      ? "Transcribing..."
+      : "Pasted ✓";
+
+  return (
+    <div className="pill-wrapper">
+      <div className={`pill pill-${status}`}>
+        <span className="pill-dot" />
+        <span className="pill-text">{label}</span>
+      </div>
+    </div>
+  );
+}
+
+function MainApp() {
   const [recording, setRecording] = useState(false);
   const [processing, setProcessing] = useState(false);
   const [text, setText] = useState("");
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    const unlistenStatus = listen<string>("hotkey-status", (event) => {
+      if (event.payload === "recording") {
+        setRecording(true);
+        setProcessing(false);
+      } else if (event.payload === "processing") {
+        setRecording(false);
+        setProcessing(true);
+      } else if (event.payload === "done") {
+        setRecording(false);
+        setProcessing(false);
+      }
+    });
+
+    const unlistenText = listen<string>("transcript-done", (event) => {
+      if (event.payload) setText(event.payload);
+    });
+
+    return () => {
+      unlistenStatus.then((fn) => fn());
+      unlistenText.then((fn) => fn());
+    };
+  }, []);
 
   async function toggleRecording() {
     setError("");
@@ -31,7 +97,7 @@ function App() {
   return (
     <main className="container">
       <h1>Voice Typer (English)</h1>
-      <p>Click Start, speak into your mic, then click Stop.</p>
+      <p>Press your hotkey anywhere, or click below to test.</p>
 
       <button
         onClick={toggleRecording}
@@ -64,7 +130,7 @@ function App() {
             textAlign: "left",
           }}
         >
-          <strong>Transcript:</strong>
+          <strong>Last Transcript:</strong>
           <p style={{ marginTop: "0.5rem" }}>{text}</p>
         </div>
       )}
@@ -72,4 +138,8 @@ function App() {
   );
 }
 
-export default App;
+export default function App() {
+  const isOverlay =
+    new URLSearchParams(window.location.search).get("overlay") === "1";
+  return isOverlay ? <OverlayPill /> : <MainApp />;
+}

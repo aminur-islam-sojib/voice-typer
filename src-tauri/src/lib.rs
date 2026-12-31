@@ -1,12 +1,17 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-use tauri::State;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+const TOGGLE_FILE: &str = "/tmp/voice-typer.toggle";
 
 struct RecordingHandle {
     stop: Arc<AtomicBool>,
@@ -56,11 +61,66 @@ fn append_words(out: &mut String, words: &[tinyasr::Word]) {
     }
 }
 
-#[tauri::command]
-fn start_recording(state: State<AppState>) -> Result<(), String> {
+fn wl_copy(bytes: &[u8]) -> Result<(), String> {
+    let mut child = Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("wl-copy failed to start: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(bytes)
+            .map_err(|e| format!("wl-copy write failed: {e}"))?;
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("wl-copy wait failed: {e}"))?;
+    if !status.success() {
+        return Err("wl-copy exited with error".into());
+    }
+    Ok(())
+}
+
+/// Save clipboard -> copy transcript -> send Ctrl+V via ydotool -> restore clipboard.
+fn inject_text(text: &str) -> Result<(), String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+
+    // 1. Save current clipboard (best effort)
+    let prev_clipboard = Command::new("wl-paste")
+        .arg("--no-newline")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| o.stdout);
+
+    // 2. Copy transcribed text (works for English, Bangla, and all Unicode)
+    wl_copy(trimmed.as_bytes())?;
+    thread::sleep(Duration::from_millis(80));
+
+    // 3. Simulate Ctrl+V (Linux keycodes: 29 = LeftCtrl, 47 = V)
+    let status = Command::new("ydotool")
+        .args(["key", "29:1", "47:1", "47:0", "29:0"])
+        .status()
+        .map_err(|e| format!("ydotool failed: {e}"))?;
+    if !status.success() {
+        return Err("ydotool exited with error (is ydotoold running?)".into());
+    }
+
+    // 4. Restore previous clipboard after the target app reads the paste
+    if let Some(prev) = prev_clipboard {
+        thread::sleep(Duration::from_millis(350));
+        let _ = wl_copy(&prev);
+    }
+
+    Ok(())
+}
+
+fn begin_recording(state: &AppState) -> Result<(), String> {
     let mut guard = state.recording.lock().map_err(|_| "State lock failed")?;
     if guard.is_some() {
-        return Err("Already recording".into());
+        return Ok(());
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -112,7 +172,6 @@ fn start_recording(state: State<AppState>) -> Result<(), String> {
         while !stop_flag.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(25));
         }
-
         drop(stream);
 
         let captured = raw_samples
@@ -143,8 +202,7 @@ fn start_recording(state: State<AppState>) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-fn stop_recording(state: State<AppState>) -> Result<String, String> {
+fn finish_recording(state: &AppState, auto_paste: bool) -> Result<String, String> {
     let handle = state
         .recording
         .lock()
@@ -153,10 +211,102 @@ fn stop_recording(state: State<AppState>) -> Result<String, String> {
         .ok_or("Not currently recording")?;
 
     handle.stop.store(true, Ordering::Relaxed);
-    handle
+    let text = handle
         .worker
         .join()
-        .map_err(|_| "Recorder thread crashed".to_string())?
+        .map_err(|_| "Recorder thread crashed".to_string())??;
+
+    if auto_paste && !text.is_empty() {
+        inject_text(&text)?;
+    }
+
+    Ok(text)
+}
+
+#[tauri::command]
+fn start_recording(state: State<AppState>) -> Result<(), String> {
+    begin_recording(&state)
+}
+
+#[tauri::command]
+async fn stop_recording(state: State<'_, AppState>) -> Result<String, String> {
+    let handle = state
+        .recording
+        .lock()
+        .map_err(|_| "State lock failed")?
+        .take()
+        .ok_or("Not currently recording")?;
+
+    handle.stop.store(true, Ordering::Relaxed);
+    tauri::async_runtime::spawn_blocking(move || {
+        handle
+            .worker
+            .join()
+            .map_err(|_| "Recorder thread crashed".to_string())?
+    })
+    .await
+    .map_err(|e| format!("Task join error: {e}"))?
+}
+
+fn set_overlay_visible(app: &AppHandle, visible: bool) {
+    if let Some(win) = app.get_webview_window("overlay") {
+        if visible {
+            let _ = win.show();
+        } else {
+            let _ = win.hide();
+        }
+    }
+}
+
+fn spawn_hotkey_watcher(app: AppHandle) {
+    thread::spawn(move || {
+        let path = Path::new(TOGGLE_FILE);
+        loop {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+                let state = app.state::<AppState>();
+                let is_recording = state
+                    .recording
+                    .lock()
+                    .map(|g| g.is_some())
+                    .unwrap_or(false);
+
+                if !is_recording {
+                    if let Err(e) = begin_recording(&state) {
+                        eprintln!("Start error: {e}");
+                    } else {
+                        println!("[Voice Typer] Listening...");
+                        let _ = app.emit("hotkey-status", "recording");
+                        set_overlay_visible(&app, true);
+                    }
+                } else {
+                    println!("[Voice Typer] Transcribing...");
+                    let _ = app.emit("hotkey-status", "processing");
+                    match finish_recording(&state, false) {
+                        Ok(text) => {
+                            let _ = app.emit("hotkey-status", "done");
+                            let _ = app.emit("transcript-done", text.clone());
+                            // Hide pill FIRST and give GNOME Wayland 250ms to restore cursor focus
+                            set_overlay_visible(&app, false);
+                            thread::sleep(Duration::from_millis(250));
+                            if !text.is_empty() {
+                                if let Err(e) = inject_text(&text) {
+                                    eprintln!("Paste error: {e}");
+                                } else {
+                                    println!("[Voice Typer] Pasted: {}", text);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("Finish error: {e}");
+                            set_overlay_visible(&app, false);
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(80));
+        }
+    });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -169,6 +319,10 @@ pub fn run() {
         .manage(AppState {
             models: Arc::new(models),
             recording: Mutex::new(None),
+        })
+        .setup(|app| {
+            spawn_hotkey_watcher(app.handle().clone());
+            Ok(())
         })
         .invoke_handler(tauri::generate_handler![start_recording, stop_recording])
         .run(tauri::generate_context!())
