@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import "./App.css";
 
 type Mode = "auto" | "en" | "bn";
+type PillStatus = "recording" | "processing" | "done" | "lang-flash";
 
 function normalizeMode(v: string): Mode {
   if (v === "bn") return "bn";
@@ -12,26 +13,25 @@ function normalizeMode(v: string): Mode {
 }
 
 function OverlayPill() {
-  const [status, setStatus] = useState<"recording" | "processing" | "done" | "lang-flash">(
-    "recording"
-  );
+  const [status, setStatus] = useState<PillStatus>("recording");
   const [mode, setMode] = useState<Mode>("en");
 
   useEffect(() => {
     document.documentElement.classList.add("overlay-mode");
     document.body.classList.add("overlay-mode");
 
-    invoke<string>("get_language")
-      .then((l) => setMode(normalizeMode(l)))
-      .catch(() => {});
+    const syncLang = () =>
+      invoke<string>("get_language")
+        .then((l) => setMode(normalizeMode(l)))
+        .catch(() => {});
+
+    syncLang();
 
     const unlistenStatus = listen<string>("hotkey-status", (event) => {
-      if (
-        event.payload === "recording" ||
-        event.payload === "processing" ||
-        event.payload === "done" || event.payload === "lang-flash"
-      ) {
-        setStatus(event.payload);
+      const p = event.payload;
+      if (p === "recording" || p === "processing" || p === "done" || p === "lang-flash") {
+        setStatus(p);
+        syncLang();
       }
     });
 
@@ -45,21 +45,42 @@ function OverlayPill() {
     };
   }, []);
 
-  const badge = mode === "bn" ? "বাং" : mode === "en" ? "EN" : "AUTO";
-  const label =
-    status === "recording"
-      ? `Listening (${badge})`
-      : status === "lang-flash"
-      ? `Language: ${mode === "bn" ? "বাংলা" : "EN"}`
-      : status === "processing"
-      ? "Transcribing..."
-      : "Pasted ✓";
+  const langText = mode === "bn" ? "BN" : mode === "auto" ? "AUTO" : "EN";
 
   return (
     <div className="pill-wrapper">
-      <div className={`pill pill-${status}`}>
-        <span className="pill-dot" />
-        <span className="pill-text">{label}</span>
+      <div className={`wave-pill pill-${status}`}>
+        {status === "recording" ? (
+          <div className="g-wave" aria-hidden="true">
+            <span className="g-bar" />
+            <span className="g-bar" />
+            <span className="g-bar" />
+            <span className="g-bar" />
+            <span className="g-bar" />
+          </div>
+        ) : (
+          <span className="pill-status-icon" />
+        )}
+
+        <span className="pill-text">
+          {status === "recording"
+            ? "Listening"
+            : status === "processing"
+            ? "Transcribing…"
+            : status === "lang-flash"
+            ? `Switched to ${langText}`
+            : "Pasted ✓"}
+        </span>
+
+        {status !== "lang-flash" && (
+          <span className={`pill-lang-badge ${mode === "bn" ? "is-bn" : ""}`}>
+            {langText}
+          </span>
+        )}
+
+        {(status === "recording" || status === "processing") && (
+          <span className="g-glow-strip" aria-hidden="true" />
+        )}
       </div>
     </div>
   );
@@ -166,43 +187,25 @@ function MainApp() {
       <h1>Voice Typer</h1>
       <p>100% offline speech-to-text for English &amp; বাংলা</p>
 
-      <div
-        style={{
-          display: "inline-flex",
-          gap: "0.5rem",
-          marginTop: "0.75rem",
-        }}
-      >
+      <div style={{ display: "inline-flex", gap: "0.5rem", marginTop: "0.75rem" }}>
         <button
           onClick={() => switchMode("auto")}
           disabled={recording || processing}
-          style={{
-            padding: "0.45rem 1.1rem",
-            cursor: "pointer",
-            ...(mode === "auto" ? activeBtnStyle : {}),
-          }}
+          style={{ padding: "0.45rem 1.1rem", cursor: "pointer", ...(mode === "auto" ? activeBtnStyle : {}) }}
         >
           Auto
         </button>
         <button
           onClick={() => switchMode("en")}
           disabled={recording || processing}
-          style={{
-            padding: "0.45rem 1.1rem",
-            cursor: "pointer",
-            ...(mode === "en" ? activeBtnStyle : {}),
-          }}
+          style={{ padding: "0.45rem 1.1rem", cursor: "pointer", ...(mode === "en" ? activeBtnStyle : {}) }}
         >
           EN
         </button>
         <button
           onClick={() => switchMode("bn")}
           disabled={recording || processing}
-          style={{
-            padding: "0.45rem 1.1rem",
-            cursor: "pointer",
-            ...(mode === "bn" ? activeBtnStyle : {}),
-          }}
+          style={{ padding: "0.45rem 1.1rem", cursor: "pointer", ...(mode === "bn" ? activeBtnStyle : {}) }}
         >
           বাংলা
         </button>
@@ -212,11 +215,7 @@ function MainApp() {
         <button
           onClick={toggleRecording}
           disabled={processing}
-          style={{
-            padding: "0.75rem 1.5rem",
-            fontSize: "1rem",
-            cursor: processing ? "wait" : "pointer",
-          }}
+          style={{ padding: "0.75rem 1.5rem", fontSize: "1rem", cursor: processing ? "wait" : "pointer" }}
         >
           {recording
             ? `⏹ Stop & Transcribe (${modeLabel})`
@@ -235,9 +234,7 @@ function MainApp() {
           textAlign: "left",
         }}
       >
-        <label
-          style={{ display: "block", fontSize: "0.85rem", marginBottom: "0.4rem" }}
-        >
+        <label style={{ display: "block", fontSize: "0.85rem", marginBottom: "0.4rem" }}>
           <strong>Custom Words</strong> (comma-separated, improves spelling):
         </label>
         <div style={{ display: "flex", gap: "0.5rem" }}>
@@ -248,23 +245,16 @@ function MainApp() {
             placeholder="Sojib Ahmed, Softvence, Next.js, TypeScript"
             style={{ flex: 1, padding: "0.45rem 0.65rem" }}
           />
-          <button
-            onClick={saveHotwords}
-            style={{ padding: "0.45rem 0.9rem", cursor: "pointer" }}
-          >
+          <button onClick={saveHotwords} style={{ padding: "0.45rem 0.9rem", cursor: "pointer" }}>
             Save
           </button>
         </div>
         {savedMsg && (
-          <p style={{ color: "#52c41a", fontSize: "0.8rem", marginTop: "0.35rem" }}>
-            {savedMsg}
-          </p>
+          <p style={{ color: "#52c41a", fontSize: "0.8rem", marginTop: "0.35rem" }}>{savedMsg}</p>
         )}
       </div>
 
-      {error && (
-        <p style={{ color: "#ff6b6b", marginTop: "1rem" }}>{error}</p>
-      )}
+      {error && <p style={{ color: "#ff6b6b", marginTop: "1rem" }}>{error}</p>}
 
       {text && (
         <div
@@ -285,7 +275,6 @@ function MainApp() {
 }
 
 export default function App() {
-  const isOverlay =
-    new URLSearchParams(window.location.search).get("overlay") === "1";
+  const isOverlay = new URLSearchParams(window.location.search).get("overlay") === "1";
   return isOverlay ? <OverlayPill /> : <MainApp />;
 }

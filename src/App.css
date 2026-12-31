@@ -180,3 +180,147 @@ body.overlay-mode {
 .pill-lang-flash .pill-dot {
   background: #3b82f6;
 }
+
+/* === VOICE TYPER WAVE PILL === */
+html.overlay-mode,
+body.overlay-mode {
+  background: transparent !important;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.pill-wrapper {
+  width: 100vw;
+  height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+}
+
+.wave-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 18px;
+  border-radius: 999px;
+  background: rgba(16, 17, 23, 0.94);
+  color: #f8fafc;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 13.5px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow:
+    0 10px 26px rgba(0, 0, 0, 0.42),
+    0 0 18px rgba(66, 133, 244, 0.22);
+}
+
+.wave-pill.pill-processing {
+  box-shadow:
+    0 10px 26px rgba(0, 0, 0, 0.42),
+    0 0 18px rgba(251, 188, 5, 0.22);
+}
+
+.wave-pill.pill-done {
+  box-shadow:
+    0 10px 26px rgba(0, 0, 0, 0.42),
+    0 0 18px rgba(52, 168, 83, 0.28);
+}
+
+.wave-pill.pill-lang-flash {
+  box-shadow:
+    0 10px 26px rgba(0, 0, 0, 0.42),
+    0 0 18px rgba(66, 133, 244, 0.36);
+}
+
+/* Google-style colorful wave bars */
+.g-wave {
+  display: inline-flex;
+  align-items: center;
+  gap: 3.5px;
+  height: 20px;
+}
+
+.g-bar {
+  width: 3.5px;
+  height: 6px;
+  border-radius: 999px;
+  animation: gWaveBounce 1.05s ease-in-out infinite;
+}
+
+.g-bar:nth-child(1) { background: #4285F4; animation-delay: 0.00s; }
+.g-bar:nth-child(2) { background: #EA4335; animation-delay: 0.14s; }
+.g-bar:nth-child(3) { background: #FBBC05; animation-delay: 0.28s; }
+.g-bar:nth-child(4) { background: #34A853; animation-delay: 0.42s; }
+.g-bar:nth-child(5) { background: #8AB4F8; animation-delay: 0.56s; }
+
+@keyframes gWaveBounce {
+  0%, 100% { height: 6px; opacity: 0.72; }
+  50%      { height: 19px; opacity: 1; }
+}
+
+/* Soft shimmering bottom rainbow strip (Google voice bar feel) */
+.g-glow-strip {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 0;
+  height: 2.5px;
+  border-radius: 999px;
+  background: linear-gradient(
+    90deg,
+    #4285F4,
+    #EA4335,
+    #FBBC05,
+    #34A853,
+    #4285F4
+  );
+  background-size: 200% 100%;
+  animation: gGlowSlide 2.0s linear infinite;
+}
+
+@keyframes gGlowSlide {
+  0%   { background-position: 0% 50%; }
+  100% { background-position: 200% 50%; }
+}
+
+.pill-lang-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  background: rgba(66, 133, 244, 0.22);
+  color: #93c5fd;
+  border: 1px solid rgba(147, 197, 253, 0.28);
+}
+
+.pill-lang-badge.is-bn {
+  background: rgba(52, 168, 83, 0.22);
+  color: #86efac;
+  border-color: rgba(134, 239, 172, 0.30);
+}
+
+.pill-status-icon {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+
+.pill-done .pill-status-icon {
+  background: #34A853;
+}
+
+.pill-processing .pill-status-icon {
+  background: #FBBC05;
+  animation: gPulse 0.9s ease-in-out infinite;
+}
+
+@keyframes gPulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50%      { transform: scale(0.75); opacity: 0.55; }
+}

@@ -387,10 +387,15 @@ fn spawn_hotkey_watcher(app: AppHandle) {
                     let next = if guard.as_str() == "bn" { "en" } else { "bn" };
                     *guard = next.to_string();
                     println!("[Voice Typer] Quick-switched language -> {next}");
-                    let _ = app.emit("lang-changed", next);
                     if !is_rec {
-                        let _ = app.emit("hotkey-status", "lang-flash");
                         set_overlay_visible(&app, true);
+                        let app_emit = app.clone();
+                        let next_str = next.to_string();
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(35));
+                            let _ = app_emit.emit("lang-changed", next_str);
+                            let _ = app_emit.emit("hotkey-status", "lang-flash");
+                        });
                         let app_clone = app.clone();
                         let state_clone = app.clone();
                         thread::spawn(move || {
