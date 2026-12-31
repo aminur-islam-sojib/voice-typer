@@ -50,19 +50,32 @@ const THEMES = [
   {
     id: "google",
     label: "Google Colors",
-    colors: ["#4285F4", "#EA4335", "#FBBC05", "#34A853", "#8AB4F8"],
+    colors: ["#4285F4", "#60A5FA", "#EA4335", "#FBBC05", "#34A853", "#34D399"],
+    heights: [10, 16, 26, 20, 15, 9],
   },
   {
     id: "minimal",
     label: "Minimal White",
-    colors: ["#d1d5db", "#f3f4f6", "#ffffff", "#f3f4f6", "#d1d5db"],
+    colors: ["#d1d5db", "#e5e7eb", "#ffffff", "#f3f4f6", "#e5e7eb", "#cbd5e1"],
+    heights: [10, 16, 26, 20, 15, 9],
   },
   {
     id: "aurora",
     label: "Aurora Glow",
-    colors: ["#38bdf8", "#818cf8", "#c084fc", "#f472b6", "#2dd4bf"],
+    colors: ["#38bdf8", "#60a5fa", "#818cf8", "#a855f7", "#c084fc", "#ec4899"],
+    heights: [10, 16, 26, 20, 15, 9],
   },
 ];
+
+function CheckBadge() {
+  return (
+    <span className="vt-check" aria-hidden="true">
+      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3.2" strokeLinecap="round" strokeLinejoin="round">
+        <polyline points="20 6 9 17 4 12" />
+      </svg>
+    </span>
+  );
+}
 
 export function SettingsPanel() {
   const [tab, setTab] = useState<Tab>("appearance");
@@ -163,17 +176,19 @@ export function SettingsPanel() {
 
   return (
     <div className="vt-shell">
+      <div className="vt-arc-top" aria-hidden="true" />
+      <div className="vt-orb-top" aria-hidden="true" />
+      <div className="vt-arc-bottom" aria-hidden="true" />
+
       <aside className="vt-sidebar">
         <div className="vt-brand">
-          <div className="vt-brand-icon" aria-hidden="true">
-            <span style={{ height: 10, background: "#4285F4" }} />
-            <span style={{ height: 16, background: "#EA4335" }} />
-            <span style={{ height: 20, background: "#FBBC05" }} />
-            <span style={{ height: 14, background: "#34A853" }} />
-          </div>
+          <div className="vt-brand-orb" aria-hidden="true" />
           <div>
             <div className="vt-brand-title">Voice Typer</div>
-            <div className="vt-brand-sub">Offline EN / বাংলা</div>
+            <div className="vt-brand-sub">
+              <span className="vt-dot" />
+              <span>Offline · EN / বাংলা</span>
+            </div>
           </div>
         </div>
 
@@ -182,20 +197,41 @@ export function SettingsPanel() {
             className={`vt-nav-btn ${tab === "appearance" ? "active" : ""}`}
             onClick={() => setTab("appearance")}
           >
-            Pill &amp; Appearance
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+              <rect x="3" y="3" width="18" height="18" rx="3" />
+              <line x1="3" y1="12" x2="21" y2="12" />
+              <line x1="12" y1="3" x2="12" y2="21" />
+            </svg>
+            <span>Pill &amp; Appearance</span>
           </button>
+
           <button
             className={`vt-nav-btn ${tab === "shortcuts" ? "active" : ""}`}
             onClick={() => setTab("shortcuts")}
           >
-            Shortcuts &amp; Behavior
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+              <rect x="2" y="5" width="20" height="14" rx="2" />
+              <line x1="6" y1="9" x2="6.01" y2="9" />
+              <line x1="10" y1="9" x2="10.01" y2="9" />
+              <line x1="14" y1="9" x2="14.01" y2="9" />
+              <line x1="18" y1="9" x2="18.01" y2="9" />
+              <line x1="7" y1="14" x2="17" y2="14" />
+            </svg>
+            <span>Shortcuts &amp; Behavior</span>
           </button>
+
           <button
             className={`vt-nav-btn ${tab === "language" ? "active" : ""}`}
             onClick={() => setTab("language")}
           >
-            Language &amp; Words
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="12" cy="12" r="9" />
+              <line x1="3" y1="12" x2="21" y2="12" />
+              <path d="M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18" />
+            </svg>
+            <span>Language &amp; Words</span>
           </button>
+
           <button
             className={`vt-nav-btn ${tab === "history" ? "active" : ""}`}
             onClick={() => {
@@ -203,8 +239,13 @@ export function SettingsPanel() {
               loadHistory();
             }}
           >
-            History
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="12" cy="12" r="9" />
+              <polyline points="12 7 12 12 15 15" />
+            </svg>
+            <span>History</span>
           </button>
+
           <button
             className={`vt-nav-btn ${tab === "system" ? "active" : ""}`}
             onClick={() => {
@@ -212,16 +253,21 @@ export function SettingsPanel() {
               loadDiagnostics();
             }}
           >
-            Audio &amp; System
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M12 2a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z" />
+              <path d="M19 10v1a7 7 0 0 1-14 0v-1" />
+              <line x1="12" y1="18" x2="12" y2="22" />
+            </svg>
+            <span>Audio &amp; System</span>
           </button>
         </nav>
 
         <div className="vt-sidebar-foot">
-          <div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, color: "#e8edff", fontWeight: 500 }}>
             <span className="vt-dot" />
-            Running locally on CPU
+            <span>Running locally on CPU</span>
           </div>
-          <div style={{ marginTop: 4 }}>
+          <div style={{ marginTop: 6 }}>
             Closing this window keeps Voice Typer active in your system tray.
           </div>
         </div>
@@ -258,67 +304,95 @@ export function SettingsPanel() {
             <section className="vt-card">
               <div className="vt-card-head">
                 <div>
-                  <div className="vt-card-title">Floating Pill Position</div>
+                  <div className="vt-card-title-row">
+                    <span className="vt-card-icon" aria-hidden="true">
+                      <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z" />
+                        <circle cx="12" cy="10" r="3" />
+                      </svg>
+                    </span>
+                    <div className="vt-card-title">Floating Pill Position</div>
+                  </div>
                   <div className="vt-card-desc">
                     Pick one of 6 spots on your screen. Changes apply immediately.
                   </div>
                 </div>
-                <button className="vt-btn vt-btn-primary" onClick={previewPill}>
-                  Test Pill
+                <button className="vt-btn" onClick={previewPill}>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                    <polyline points="21 3 21 9 15 9" />
+                  </svg>
+                  <span>Test Pill</span>
                 </button>
               </div>
 
               <div className="vt-screen-grid">
-                {POSITIONS.map((p) => (
-                  <button
-                    key={p.id}
-                    className={`vt-pos-btn ${
-                      settings.pill_position === p.id ? "active" : ""
-                    }`}
-                    onClick={() => {
-                      update({ pill_position: p.id });
-                      invoke("preview_overlay", { position: p.id }).catch(() => {});
-                    }}
-                  >
-                    <span className="vt-pos-pill" />
-                    <span>{p.label}</span>
-                  </button>
-                ))}
+                {POSITIONS.map((p) => {
+                  const active = settings.pill_position === p.id;
+                  return (
+                    <button
+                      key={p.id}
+                      className={`vt-pos-btn ${active ? "active" : ""}`}
+                      onClick={() => {
+                        update({ pill_position: p.id });
+                        invoke("preview_overlay", { position: p.id }).catch(() => {});
+                      }}
+                    >
+                      {active && <CheckBadge />}
+                      <span className="vt-pos-pill" />
+                      <span>{p.label}</span>
+                    </button>
+                  );
+                })}
               </div>
             </section>
 
             <section className="vt-card">
               <div className="vt-card-head">
                 <div>
-                  <div className="vt-card-title">Wave Theme</div>
+                  <div className="vt-card-title-row">
+                    <span className="vt-card-icon" style={{ color: "#a78bfa" }} aria-hidden="true">
+                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round">
+                        <line x1="4" y1="10" x2="4" y2="14" />
+                        <line x1="8" y1="6" x2="8" y2="18" />
+                        <line x1="12" y1="3" x2="12" y2="21" />
+                        <line x1="16" y1="7" x2="16" y2="17" />
+                        <line x1="20" y1="10" x2="20" y2="14" />
+                      </svg>
+                    </span>
+                    <div className="vt-card-title">Wave Theme</div>
+                  </div>
                   <div className="vt-card-desc">
                     Style preset saved to settings.json for the floating pill.
                   </div>
                 </div>
               </div>
+
               <div className="vt-theme-grid">
-                {THEMES.map((t) => (
-                  <button
-                    key={t.id}
-                    className={`vt-theme-btn ${
-                      settings.wave_theme === t.id ? "active" : ""
-                    }`}
-                    onClick={() => update({ wave_theme: t.id })}
-                  >
-                    <div className="vt-mini-waves">
-                      {t.colors.map((c, idx) => (
-                        <span
-                          key={idx}
-                          style={{
-                            height: [8, 14, 18, 13, 9][idx],
-                            background: c,
-                          }}
-                        />
-                      ))}
-                    </div>
-                    <span>{t.label}</span>
-                  </button>
-                ))}
+                {THEMES.map((t) => {
+                  const active = settings.wave_theme === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      className={`vt-theme-btn ${active ? "active" : ""}`}
+                      onClick={() => update({ wave_theme: t.id })}
+                    >
+                      {active && <CheckBadge />}
+                      <div className="vt-mini-waves">
+                        {t.colors.map((c, idx) => (
+                          <span
+                            key={idx}
+                            style={{
+                              height: t.heights[idx],
+                              background: c,
+                            }}
+                          />
+                        ))}
+                      </div>
+                      <span>{t.label}</span>
+                    </button>
+                  );
+                })}
               </div>
             </section>
           </>
@@ -498,8 +572,9 @@ export function SettingsPanel() {
 
             {history.length === 0 ? (
               <div className="vt-empty">
-                No transcriptions logged yet. Wire <code>vt_push_history(&amp;text, &amp;lang)</code>{" "}
-                right after pasting in <code>lib.rs</code> to automatically fill this list.
+                No transcriptions logged yet. Wire{" "}
+                <code>vt_push_history(&amp;text, &amp;lang)</code> right after pasting in{" "}
+                <code>lib.rs</code> to fill this list automatically.
               </div>
             ) : (
               <div className="vt-history-list">

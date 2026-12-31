@@ -145,9 +145,11 @@ fn inject_text(text: &str) -> Result<(), String> {
         return Err("ydotool exited with error (is ydotoold running?)".into());
     }
 
-    if let Some(prev) = prev_clipboard {
+    if vt_load_settings().restore_clipboard {
+        if let Some(prev) = prev_clipboard {
         thread::sleep(Duration::from_millis(350));
         let _ = wl_copy(&prev);
+    }
     }
 
     Ok(())
@@ -427,6 +429,7 @@ fn finish_recording(state: &AppState, auto_paste: bool) -> Result<String, String
 
     if auto_paste && !text.is_empty() {
         inject_text(&text)?;
+    vt_push_history(&text, &state.active_lang.lock().ok().map(|l| l.clone()).unwrap_or_else(|| "en".to_string()));
     }
 
     Ok(text)
@@ -512,6 +515,7 @@ async fn stop_recording(state: State<'_, AppState>) -> Result<String, String> {
 fn set_overlay_visible(app: &AppHandle, visible: bool) {
     if let Some(win) = app.get_webview_window("overlay") {
         if visible {
+        vt_position_overlay(app, &vt_load_settings().pill_position);
             let _ = win.show();
         } else {
             let _ = win.hide();
@@ -756,7 +760,8 @@ fn get_settings() -> AppSettings {
 }
 
 #[tauri::command]
-fn save_settings(app: tauri::AppHandle, settings: AppSettings) -> Result<(), String> {
+fn save_settings(app: tauri::AppHandle, state: tauri::State<AppState>, settings: AppSettings) -> Result<(), String> {
+    state.live_preview.store(settings.live_preview, Ordering::Relaxed);
     use tauri::Emitter;
     if let Some(parent) = vt_settings_path().parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -780,6 +785,7 @@ fn preview_overlay(app: tauri::AppHandle, position: String) -> Result<(), String
     use tauri::Manager;
     vt_position_overlay(&app, &position);
     if let Some(overlay) = app.get_webview_window("overlay") {
+        let _ = overlay.set_always_on_top(true);
         let _ = overlay.show();
         let overlay_clone = overlay.clone();
         std::thread::spawn(move || {
@@ -796,7 +802,8 @@ fn get_hotwords_text() -> String {
 }
 
 #[tauri::command]
-fn save_hotwords_text(text: String) -> Result<(), String> {
+fn save_hotwords_text(text: String, state: tauri::State<AppState>) -> Result<(), String> {
+    if let Ok(mut list) = state.hotwords.lock() { *list = parse_hotwords(&text); }
     let _ = std::fs::create_dir_all("../models");
     std::fs::write("../models/hotwords.txt", text).map_err(|e| e.to_string())
 }

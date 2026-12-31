@@ -4,6 +4,34 @@ import { listen } from "@tauri-apps/api/event";
 import "./App.css";
 import { SettingsPanel } from "./SettingsPanel";
 
+
+/* vt-overlay-theme-wired */
+const VT_WAVE_PALETTES: Record<string, string[]> = {
+  google: ["#4285F4", "#EA4335", "#FBBC05", "#34A853", "#8AB4F8"],
+  minimal: ["#cbd5e1", "#e5e7eb", "#ffffff", "#f1f5f9", "#cbd5e1"],
+  aurora: ["#38bdf8", "#818cf8", "#a855f7", "#e879f9", "#2dd4bf"],
+};
+
+function applyOverlayWavePalette(theme: string) {
+  const palette = VT_WAVE_PALETTES[theme] || VT_WAVE_PALETTES.google;
+  document.documentElement.dataset.vtTheme = theme;
+  const root = document.documentElement.style;
+  palette.forEach((c, i) => root.setProperty(`--vt-bar-${i}`, c));
+
+  // Direct style update on common wave bar selectors inside the floating pill
+  const selectors = [".wave-bar", ".pill-wave span", ".wave span", "[data-bar]"];
+  for (const sel of selectors) {
+    const els = document.querySelectorAll<HTMLElement>(sel);
+    if (els.length >= 4) {
+      els.forEach((el, i) => {
+        el.style.background = palette[i % palette.length];
+        el.style.backgroundColor = palette[i % palette.length];
+      });
+    }
+  }
+}
+
+
 type Mode = "auto" | "en" | "bn";
 type PillStatus = "recording" | "processing" | "done" | "lang-flash";
 
@@ -250,4 +278,22 @@ function MainApp() {
 export default function App() {
   const isOverlay = new URLSearchParams(window.location.search).get("overlay") === "1";
   return isOverlay ? <OverlayPill /> : <MainApp />;
+}
+
+
+if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+  import("@tauri-apps/api/core").then(({ invoke }) => {
+    invoke<{ wave_theme?: string; enter_to_stop?: boolean }>("get_settings")
+      .then((s) => {
+        const theme = s?.wave_theme || "google";
+        applyOverlayWavePalette(theme);
+        window.setInterval(() => applyOverlayWavePalette(document.documentElement.dataset.vtTheme || theme), 350);
+      })
+      .catch(() => {});
+  });
+  import("@tauri-apps/api/event").then(({ listen }) => {
+    listen<{ wave_theme?: string }>("settings-updated", (ev) => {
+      applyOverlayWavePalette(ev.payload?.wave_theme || "google");
+    }).catch(() => {});
+  });
 }
