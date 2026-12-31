@@ -1083,6 +1083,8 @@ pub fn run() {
         .setup(|app| {
             setup_tray(app.handle())?;
             spawn_hotkey_watcher(app.handle().clone());
+            #[cfg(target_os = "linux")]
+            spawn_enter_key_watcher(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
